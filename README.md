@@ -1,6 +1,10 @@
 # voice-avatar-box · 老人陪伴智能机器人
 
-面向老年人的语音陪伴与服药提醒机器人，硬件基于 ESP32-S3。它同时是 [AJP1 适老化设备开放协议](https://github.com/25283531/aging-device-open-protocol) 的**网关（hub）参考实现**：雷达、药箱等适老化设备通过 ESP-NOW / BLE 接入本机，本机把事件经 MQTT 上送[统一后端](https://github.com/ajp1-dev/ajp1-backend)与家属端。
+面向老年人的语音陪伴与服药提醒机器人，硬件基于 ESP32-S3：语音对话、形象显示、服药提醒与确认，家属通过 APP 绑定设备、设置提醒、查看回执。固件借鉴开源 xiaozhi-esp32 的公开协议与设计，语音链路与业务后端为自研（见 [ajp1-backend](https://github.com/ajp1-dev/ajp1-backend)）。
+
+**当前状态**：这是已在真实家庭场景运行的系统（原 elder-xiaomi 项目）的固件与家属端部分，2026-12-13 拆分导入本仓库。它现在还不是 AJP1 网关——设备层（ESP-NOW/BLE 接入雷达、药箱等适老化设备）尚不存在。
+
+**重写目标**：按 [AJP1 适老化设备开放协议](https://github.com/ajp1-dev/aging-device-open-protocol)（线级规范 v0.4 已冻结）把本机升级为 AJP1 网关（hub）参考实现：适老化设备通过 ESP-NOW / BLE 接入本机，本机把事件经 MQTT 上送统一后端与家属端。路线见下「状态」一节。
 
 ## 状态
 
@@ -29,6 +33,6 @@
 
 ## 相关仓库
 
-- 协议：[aging-device-open-protocol](https://github.com/25283531/aging-device-open-protocol)（线级规范 v0.4 已冻结）
+- 协议：[aging-device-open-protocol](https://github.com/ajp1-dev/aging-device-open-protocol)（线级规范 v0.4 已冻结）
 - 统一后端：[ajp1-backend](https://github.com/ajp1-dev/ajp1-backend)
 - 组织主页：[ajp1-dev](https://github.com/ajp1-dev)
