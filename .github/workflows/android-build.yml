@@ -144,7 +144,7 @@ jobs:
           echo "keystore_file=$KS" >> "$GITHUB_OUTPUT"
           echo "签名证书就绪，别名 $KEY_ALIAS"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
