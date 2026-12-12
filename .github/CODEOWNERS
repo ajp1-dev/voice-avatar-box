@@ -1,0 +1,19 @@
+# CODEOWNERS —— 危险路径所有权登记（voice-avatar-box）
+#
+# 本文件只回答一个问题：哪些路径出事就是设备侧数据损坏级事故，改之前必须有人盯。
+# 2026-12-13 仓库拆分时从 elder-xiaomi 的 CODEOWNERS 改写：后端危险路径随
+# server/ 迁入 ajp1-backend 并在那边登记；这里登记固件与 APP 侧的危险路径。
+
+# 默认行：其余全部归仓库所有者。
+* @25283531
+
+# elder 组件：提醒本地存储、断网链路、服药确认。改错 = 老人收不到提醒或
+# 误确认服药，属于安全相关路径，必须有人 review。
+/firmware/components/elder/ @25283531
+
+# elder 组件合入 xiaozhi 源码树的注入脚本：改错 = 编译出的固件悄悄少了
+# elder 功能或带错配置（OTA 地址等），且 CI 未必能发现。
+/tools/merge_to_xiaozhi.py @25283531
+
+# CI 本体：改这里 = 改「什么能进 main」，包括门禁自己。
+/.github/workflows/ @25283531

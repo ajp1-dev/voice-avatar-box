@@ -1,0 +1,154 @@
+{
+  "globalStyle": {
+    "navigationStyle": "default",
+    "navigationBarTitleText": "老人陪伴助手",
+    "navigationBarBackgroundColor": "#f8f8f8",
+    "navigationBarTextStyle": "black",
+    "backgroundColor": "#FFFFFF"
+  },
+  "easycom": {
+    "autoscan": true,
+    "custom": {
+      "^fg-(.*)": "@/components/fg-$1/fg-$1.vue",
+      "^wd-(.*)": "wot-design-uni/components/wd-$1/wd-$1.vue",
+      "^(?!z-paging-refresh|z-paging-load-more)z-paging(.*)": "z-paging/components/z-paging$1/z-paging$1.vue"
+    }
+  },
+  "tabBar": {
+    "custom": false,
+    "color": "#9aa0a6",
+    "selectedColor": "#e8590c",
+    "backgroundColor": "#fff",
+    "borderStyle": "white",
+    "height": "58px",
+    "fontSize": "12px",
+    "iconWidth": "26px",
+    "spacing": "4px",
+    "list": [
+      {
+        "iconPath": "static/tabbar/home.png",
+        "selectedIconPath": "static/tabbar/homeHL.png",
+        "pagePath": "pages/home/index",
+        "text": "首页",
+        "icon": "home",
+        "iconType": "uiLib"
+      },
+      {
+        "iconPath": "static/tabbar/device.png",
+        "selectedIconPath": "static/tabbar/device_activate.png",
+        "pagePath": "pages/device/index",
+        "text": "设备",
+        "icon": "i-carbon-devices",
+        "iconType": "uiLib"
+      },
+      {
+        "iconPath": "static/tabbar/example.png",
+        "selectedIconPath": "static/tabbar/exampleHL.png",
+        "pagePath": "pages/schedule/index",
+        "text": "日程",
+        "icon": "i-carbon-calendar",
+        "iconType": "uiLib"
+      },
+      {
+        "iconPath": "static/tabbar/personal.png",
+        "selectedIconPath": "static/tabbar/personalHL.png",
+        "pagePath": "pages/profile/index",
+        "text": "我的",
+        "icon": "i-carbon-user",
+        "iconType": "uiLib"
+      }
+    ]
+  },
+  "pages": [
+    {
+      "path": "pages/home/index",
+      "type": "home",
+      "style": {
+        "navigationBarTitleText": "老人陪伴助手"
+      }
+    },
+    {
+      "path": "pages/device/index",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "设备"
+      }
+    },
+    {
+      "path": "pages/device-config/index",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "设备配置",
+        "navigationStyle": "custom"
+      }
+    },
+    {
+      "path": "pages/elder/avatar",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "选择形象"
+      }
+    },
+    {
+      "path": "pages/elder/reminder-edit",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "编辑提醒"
+      }
+    },
+    {
+      "path": "pages/elder/stats",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "交互统计"
+      }
+    },
+    {
+      "path": "pages/login/forgot-password",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "找回密码"
+      }
+    },
+    {
+      "path": "pages/login/index",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "登录"
+      }
+    },
+    {
+      "path": "pages/login/privacy-policy-zh",
+      "type": "page",
+      "layout": "default",
+      "style": {
+        "navigationStyle": "custom",
+        "navigationBarTitleText": "隐私政策"
+      }
+    },
+    {
+      "path": "pages/login/user-agreement-zh",
+      "type": "page",
+      "layout": "default",
+      "style": {
+        "navigationStyle": "custom",
+        "navigationBarTitleText": "用户协议"
+      }
+    },
+    {
+      "path": "pages/profile/index",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "我的"
+      }
+    },
+    {
+      "path": "pages/schedule/index",
+      "type": "page",
+      "style": {
+        "navigationBarTitleText": "日程"
+      }
+    }
+  ],
+  "subPackages": []
+}

@@ -1,0 +1,940 @@
+name: firmware-build
+
+# ESP32-S3 固件：在 GitHub runner 上用 Espressif 官方 ESP-IDF 容器编译。
+#
+# 为什么放 CI：
+#   - 本机资源有限，全量编译 2277 个目标（含 LVGL / esp-sr / EAF 形象）耗时长
+#   - runner 每次都是干净环境，不受本机 PATH / MSYS / 工具链污染影响
+#
+# 流程：checkout → merge_to_xiaozhi.py 注入 elder → idf.py set-target esp32s3 → build
+#       → merge-bin 出单文件烧录镜像 → 上传 artifact
+#
+# OTA 地址（重要，改前先读）：
+#   CONFIG_OTA_URL 的默认值在 firmware/xiaozhi/main/Kconfig.projbuild，
+#   已指向本项目自己的服务端 https://152.136.230.132/api/voice/ota（IP 直连，
+#   2026-10-18 起：域名未备案被厂商按 SNI 阻断，连 IP 不带 SNI 可绕过）。
+#   本工作流的 server_url 输入**只**覆盖 CONFIG_ELDER_SERVER_URL，不动 OTA_URL；
+#   下方「校验 OTA 地址」步骤每次构建都会把生效值打进日志，地址写错**直接让构建失败**
+#   （2026-10-18 起从 warning 升级为 exit 1：错误域名曾靠"只警告"静默流出出厂固件）。
+#   设备运行时还可被 NVS（settings("wifi") 的 ota_url，见 main/ota.cc
+#   的 GetCheckVersionUrl）覆盖，不必重新烧录。
+#
+# 触发：改动 firmware/ 或本文件时自动跑；也可手动（可覆盖板卡与后端地址）。
+
+on:
+  push:
+    paths:
+      - 'firmware/**'
+      - 'tools/merge_to_xiaozhi.py'
+      # 主机单测（host-test job）的用例文件：改它必须也跑一遍，
+      # 否则"改了测试却没人跑"是比没有测试更糟的状态。
+      - 'tools/test_rmd_sched.c'
+      # 固件静态闸门（fw-static job）：改断言本身也要跑一遍，
+      # 否则它可能早就跟代码脱节、却一直显示绿的。
+      - 'tools/smoke_wifi_trial.py'
+      # 内置语音片段的 OpusHead/帧长校验（2026-11-03）。
+      # **必须单列**：它读的是 firmware/ 下的 .ogg，但"改脚本"这件事本身
+      # 不会碰 firmware/，不列进来就会出现「改了校验逻辑但 CI 不跑」。
+      - 'tools/verify_elder_clips.py'
+      # AGC / 降噪 生效性（2026-11-04）。同理必须单列：它读的是
+      # afe_audio_processor.cc 与 sdkconfig.defaults，但"改断言本身"不碰
+      # firmware/，不列进来就会「改了断言却没人跑」。
+      - 'tools/smoke_afe_agc_ns.py'
+      # 库能力校验（2026-11-04，跑在 build 之后）：读 .a 的符号表，
+      # 证明「降噪只有 NSNet2 模型、AGC 真有实现」。改这个断言本身也要跑。
+      - 'tools/smoke_esp_sr_ns_libs.py'
+      # printf 格式串门禁（2026-11-04，真机崩在 FlushSubtitles）。
+      # 它读的是 firmware/ 下的 .cc，但"改门禁本身"不碰 firmware/，
+      # 不单列就会「改了断言却没人跑」。
+      - 'tools/smoke_fw_printf_fmt.py'
+      - '.github/workflows/firmware-build.yml'
+  workflow_dispatch:
+    inputs:
+      idf_version:
+        description: 'ESP-IDF 版本（对应 espressif/idf 镜像 tag）'
+        type: string
+        default: v5.5.1
+      server_url:
+        description: '设备要连的业务后端地址（留空则用 sdkconfig.defaults 里的值）'
+        type: string
+        default: https://152.136.230.132
+      board:
+        description: '目标板卡 Kconfig 符号（默认立创·实战派）'
+        type: string
+        default: CONFIG_BOARD_TYPE_LICHUANG_DEV_S3
+
+env:
+  IDF_TARGET: esp32s3
+  PROJECT_DIR: firmware/xiaozhi
+
+jobs:
+  # 提醒排期判定的主机单测（2026-10-23）。
+  #
+  # 为什么要单独一个 job、且**不用** IDF 容器：
+  #   elder_rmd_sched.c 是刻意做成零依赖的纯函数（只 include stdint/stdbool），
+  #   为的就是能在原生 gcc 上秒级跑完。它要防的 bug 是「服务端设成一次性的
+  #   提醒，设备每天都响」—— 这类缺陷不崩、不报错，只是行为错，真机上得等到
+  #   第二天才看得出来；放进 CI 才能在合并前拦住。
+  #   不用 IDF 镜像的另一个原因：镜像里只有 xtensa 交叉工具链、没有宿主 gcc，
+  #   而这里要编的是 x86_64 程序。
+  host-test:
+    name: 主机单测（提醒排期判定）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 编译并运行 elder_rmd_sched 单测
+        run: |
+          set -euo pipefail
+          gcc -std=c11 -Wall -Wextra -Werror \
+              -Ifirmware/components/elder/include \
+              -o /tmp/test_rmd_sched \
+              tools/test_rmd_sched.c \
+              firmware/components/elder/src/elder_rmd_sched.c
+          /tmp/test_rmd_sched
+
+      - name: 断言该模块没有引入 ESP-IDF 依赖
+        run: |
+          set -euo pipefail
+          # 这个模块的全部价值在于"能在主机上编译"。一旦有人 include 了
+          # esp_log.h / freertos/ / sdkconfig.h，host-test 会以"找不到头文件"
+          # 的形式失败，看起来像环境问题。这条断言把真正的原因说清楚。
+          if grep -nE '#include *[<"](esp_|freertos/|driver/|sdkconfig\.h)' \
+               firmware/components/elder/src/elder_rmd_sched.c \
+               firmware/components/elder/include/elder_rmd_sched.h; then
+            echo "::error::elder_rmd_sched 必须保持零依赖（只许 stdint/stdbool），否则主机单测失去意义"
+            exit 1
+          fi
+          echo "OK：无 ESP-IDF 依赖"
+
+  # 固件「远程改 WiFi」的静态闸门（2026-10-31）。
+  #
+  # 为什么单独一个 job、且跑在编译之前：它守的三条不变量（验证之前不改配置、
+  # 试连只连目标、判据是实际关联的 AP）**没有任何运行时表现**能被冒烟脚本看到
+  # —— 违反了照样能联网、照样回报成功，只是失败时无法回滚，现场后果是
+  # 「老人家里设备失联、必须上门」。这类缺陷只能静态判。
+  # 放在 build 之前是因为它几毫秒就跑完，比等 8 分钟编译拿到同一句话有用得多。
+  fw-static:
+    name: 固件静态闸门（WiFi 不变量 / 花括号 / 内置音频片段）
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # 断言按**代码位**判（先剥注释、按函数体切分），不做整文件子串匹配。
+      # 每条断言都附过「改坏 -> 变红」的证明，见 tools/smoke_wifi_trial.py 头注释。
+      - name: 改 WiFi 安全不变量（W1–W13）
+        run: python tools/smoke_wifi_trial.py
+
+      # 花括号配平：多/少一个 `}` 是编译期才发现的最贵错误，本地也跑同一条命令。
+      - name: 花括号配平自检
+        run: python tools/check_c_braces.py
+
+      # printf 格式串：本工程开了 NEWLIB_NANO_FORMAT=y，nano-printf **不支持
+      # `%lld`**，传了之后 va_arg 错位 ⇒ 把整数当指针 ⇒ LoadProhibited。
+      # 2026-11-04 真机就这么崩的（`FlushSubtitles` 里打印字幕同步耗时，
+      # 解 backtrace 落在 `_printf_i`）。这个坑 ota.cc 早就用注释记过一次，
+      # 字幕代码后来又踩回来 —— 写在注释里的教训不是判据，所以必须有这一步。
+      - name: printf 格式串门禁（nano-printf 不支持 %ll*）
+        run: python tools/smoke_fw_printf_fmt.py
+
+      # 内置语音片段的 OpusHead / 帧长校验（2026-11-03）。
+      #
+      # 为什么必须有这一条：`AudioService::PlaySound()` 从 **OpusHead** 里读
+      # 采样率，再按**硬编码 60ms** 把每个 Opus 包当一帧推给解码器。这两条
+      # 只要有一条不满足，症状都不是报错 ——
+      #   · 采样率 ≠ 24kHz ⇒ 每次播放都走 SetDecodeSampleRate() 重建解码器
+      #     （既有 popup.ogg 就是 16kHz，是这套约束的反例）；
+      #   · 包内帧长 ≠ 60ms ⇒ 解码器按 60ms 缓冲去解一个 20ms 的包，
+      #     多出来的部分是上一帧残留，听起来像卡带/回声。
+      # 编码阶段完全不报错，所以只能在拿到文件之后逐字节核对。
+      # 本步骤不依赖 IDF 工具链（纯 Python 读字节），所以放在 fw-static 而不是 build。
+      - name: 内置语音片段 OpusHead 校验（24kHz / mono / 60ms）
+        run: python tools/verify_elder_clips.py
+
+      # 2026-11-03 用户需求三条（长按即时应答 / 字幕累积 / 多条提醒同屏）。
+      # 这三件事都只能在真机上跑，本机唯一能守的是**接线**：
+      # 片段有没有被调用、字幕追加分支还在不在、旧文案有没有被改回去。
+      # 断言一律"先剥注释再匹配代码位"——本仓踩过防回归注释自己踩红的坑。
+      - name: 长按应答 / 字幕累积 / 多条提醒同屏（静态接线）
+        run: python tools/smoke_longpress_subtitle.py
+
+      # 2026-11-03 用户需求第四条：对话状态下字幕比声音快 2 秒以上。
+      #
+      # 修法是"等播放"而不是"缩缓冲"（缩缓冲会重新打开 P2 的断续/破音，
+      # 那是用户的硬约束）。判据依赖两个帧计数必须落在**两个不同的函数**
+      # 里 —— 放错了编译完全不报错，症状分别是「字幕永不显示」和
+      # 「字幕抢跑一帧」，所以只能靠静态定位函数体来守。
+      - name: 字幕与语音同步（帧计数门禁 / 静态接线）
+        run: python tools/smoke_subtitle_sync.py
+
+      # 2026-11-04：用户说「你刚才没有说内容吗？」，ASR 只返回「你刚才没有说。」
+      # 生产留证 wav 实测：上行峰值只有 0.036（-29dBFS），正常该在 -6~-12；
+      # 同一时刻底噪 0.0003 ⇒ SNR ≈ 37dB，**噪声不是问题，电平才是**。
+      #
+      # 这两处都属于"配了但什么都没发生"，而且构建/CI/审查全绿：
+      #   * AGC 自 10-15 起 agc_init = false，从来没过；
+      #   * 降噪 10-31 选了 NSNET2，可分区表没有 model 分区 ⇒ ns_init 恒 false，
+      #     两星期里一帧降噪都没做（唯一证据是开机日志的 AFE 管线串，NS 槽空的）。
+      # 只能靠静态断言守：AGC 必须 true、降噪必须走 WebRTC 算法分支、
+      # 模板与生成物必须一致（手改生成物会被下次 merge 覆盖）。
+      - name: AGC / 降噪 生效性（静态）
+        run: python tools/smoke_afe_agc_ns.py
+
+  build:
+    name: 编译 ESP32-S3 固件
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # 官方镜像里 IDF_PATH / 工具链已就位；idf.py 需先 source export.sh
+    container:
+      image: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 注入 elder 组件到 xiaozhi 源码树
+        run: |
+          set -e
+          python3 tools/merge_to_xiaozhi.py
+          python3 tools/merge_to_xiaozhi.py --check
+
+      # ⚠️ 注入副本在 `firmware/xiaozhi/.gitignore` 里，**永远不会出现在
+      # `git status` / `git diff` 里** ⇒ 它落后于源树时，本地和 CI 都看不出来，
+      # 编出来的固件用的是旧逻辑（2026-10-20 的"改了引导逻辑但屏上还是没码"
+      # 就是这一类）。`diff -rq` 是唯一能发现它的手段，必须紧跟在 merge 之后。
+      - name: 合并完整性校验（注入副本须与源树逐字节一致）
+        run: |
+          set -e
+          if ! diff -rq firmware/components/elder firmware/xiaozhi/components/elder; then
+            echo "::error::注入副本与源树不一致 —— merge 未生效或只拷了一半"
+            exit 1
+          fi
+          echo "注入副本与源树一致"
+
+      # ⚠️ 2026-10-22 真事故：提交 8b18c9d 在 elder_bridge.cc 里多留了一个 `}`，
+      # 本地所有冒烟脚本全绿（它们读文本做断言，**不编译 C++**，多一个花括号
+      # 对它们不可见），一路推到 CI 才在 `elder_bridge.cc:397` 报
+      # `expected declaration before '}' token` ⇒ 固件编不出来 ⇒ 烧录无从谈起。
+      #
+      # 用户已拍板「固件一律 CI 编，本机不编」，所以本机必须有一道**不依赖
+      # 工具链**的机械闸门。花括号配平不需要头文件、不需要交叉编译器，
+      # 几毫秒就能把这类错误挡在推送之前（本地同样一条命令：
+      # `python tools/check_c_braces.py`）。
+      #
+      # 放在「注入 elder 组件」之后、真正编译之前：报出的是**第一个**多余的
+      # 右括号所在行号，比等 8 分钟编译拿到同一句话有用得多。
+      - name: 花括号配平自检（多/少一个 `}` 是编译期才发现的最贵错误）
+        run: |
+          set -e
+          python3 tools/check_c_braces.py
+
+      - name: 按输入覆盖板卡与后端地址
+        env:
+          BOARD_SYM: ${{ inputs.board || 'CONFIG_BOARD_TYPE_LICHUANG_DEV_S3' }}
+          SERVER_URL: ${{ inputs.server_url }}
+        run: |
+          set -e
+          DEF="$PROJECT_DIR/sdkconfig.defaults"
+          python3 - "$DEF" "$BOARD_SYM" "$SERVER_URL" <<'PY'
+          import re, sys
+          path, board, url = sys.argv[1], sys.argv[2], sys.argv[3]
+          s = open(path, encoding='utf-8').read()
+          # 板卡：先把所有 CONFIG_BOARD_TYPE_* 置 n，再打开目标项
+          s = re.sub(r'^CONFIG_BOARD_TYPE_\w+=y$', lambda m: m.group(0)[:-1] + 'n',
+                     s, flags=re.M)
+          if re.search(rf'^{re.escape(board)}=', s, flags=re.M):
+              s = re.sub(rf'^{re.escape(board)}=.*$', f'{board}=y', s, flags=re.M)
+          else:
+              s += f'\n{board}=y\n'
+          if url.strip():
+              if re.search(r'^CONFIG_ELDER_SERVER_URL=', s, flags=re.M):
+                  s = re.sub(r'^CONFIG_ELDER_SERVER_URL=.*$',
+                             f'CONFIG_ELDER_SERVER_URL="{url.strip()}"', s, flags=re.M)
+              else:
+                  s += f'\nCONFIG_ELDER_SERVER_URL="{url.strip()}"\n'
+          open(path, 'w', encoding='utf-8').write(s)
+          print('板卡 =', board)
+          print('后端 =', url.strip() or '(沿用默认)')
+          PY
+          echo "--- sdkconfig.defaults 关键行 ---"
+          grep -E 'BOARD_TYPE|ELDER_SERVER_URL|EMOTE|SPIRAM|FLASHSIZE|PARTITION' "$DEF" || true
+
+      # ⚠️ 放在「覆盖板卡与地址」**之后**：自检读的就是被覆盖完的最终值。
+      #
+      # 防的是 2026-10-19 那类事故：**改了 sdkconfig.defaults 但固件没变**。
+      # kconfig 以已存在的 sdkconfig 为准、defaults 只在首次生成时参与，
+      # 且**不报错不告警** ⇒ 症状是「唤醒词改成小暖了但设备只认小智」。
+      # CI 是干净环境（无 sdkconfig）所以这里本就会绿——真正的风险在本地，
+      # 但让**同一套判据**在两边跑，才能保证「本地过了 = CI 会过」。
+      - name: 编译前配置自检
+        run: |
+          set -e
+          python3 tools/prebuild_check.py --strict
+
+      # ⚠️⚠️ managed_components **刻意不进缓存**（2026-10-23 白屏事故复盘）。
+      #
+      # 主因（已由 CI run 39910735989 日志证实，**不是**缓存）：
+      #   清单里原来写的是 `lvgl/lvgl: ~9.3.0`，按语义应等价于 >=9.3.0,<9.4.0；
+      #   但该 run 在 "Manifest files have changed, solving dependencies." 之后的
+      #   重新求解里，把 lvgl 解析成了 **9.6.0~1**：
+      #       [38/44] lvgl/lvgl (9.3.0) (.../managed_components/lvgl__lvgl)  ← 锁文件已落盘
+      #       [39/44] lvgl/lvgl (9.6.0~1)                                    ← 重新求解的结果
+      #   随后 9.6.0~1 被下载并覆盖了 9.3.0 的目录。也就是说这个约束被当成了
+      #   ">=9.3.0 不设上限"。为什么"代码没改却突然白屏"也由此解释：LVGL 9.3.0
+      #   曾经就是最新版，宽松解读无害；等 9.4/9.5/9.6 陆续发布，每次重新求解
+      #   就自动爬到最新版。
+      #
+      # 为什么 9.6 一定白屏（不可从我们这边"兼容"掉）：
+      #   9.6 的 lv_font_t 是 44 字节且字段重排：
+      #       dsc@0 fallback@4 user_data@8 get_glyph_dsc@12 get_glyph_bitmap@16
+      #       release_glyph@20 line_height@24 base_line@28 cap_height@32 ...
+      #   9.3 是 36 字节：get_glyph_dsc@0 get_glyph_bitmap@4 release_glyph@8
+      #       line_height@12 base_line@16 位域@20 dsc@24 fallback@28 user_data@32
+      #   而 78/xiaozhi-fonts 的 cbin 字库是**按 9.3 布局生成的二进制镜像**，
+      #   cbin_font_create 直接 malloc_cpy(bin_addr, sizeof(lv_font_t)) 盲拷 ⇒
+      #   9.6 编译时把文件偏移 0 的 0 当 dsc（空指针）、把偏移 24 的 dsc 值 36
+      #   当 line_height ⇒ 字形零命中 ⇒ **白屏/字幕消失/图片不显示**。
+      #   注意 lv_font_fmt_txt_dsc_t 在 9.3/9.6 之间也变了（cmap_num 由 9 位位域
+      #   变成完整 u16，尾部新增 are_glyphs_dynamic_loaded），而 glyph_dsc/cmaps
+      #   数组是 LVGL 自己的 lv_font_get_glyph_dsc_fmt_txt 按编译期结构体读的 ——
+      #   所以"改我们自己的加载代码去兼容 9.6"是**做不到**的，唯一正解是
+      #   编译期就用 9.3.0。清单已改为 `lvgl/lvgl: '==9.3.0'` 精确钉死。
+      #
+      # 次因（缓存，已一并消除）：缓存恢复是"整棵目录树替换"，而 IDF 对**已在
+      #   managed_components 里**的组件只按目录内 idf_component.yml 的版本号判断
+      #   要不要重下、**不校验内容哈希** ⇒ 一旦某次误装了 9.6，它会一直粘在缓存里
+      #   自我复制，让问题看起来像"随机"复发。
+      #
+      # 因此这里**只缓存 ccache**（ccache 按内容哈希自校验，陈旧不会改变产物），
+      # 组件树每次按清单/锁文件干净下载。代价是每次多花一两分钟下载。
+      - name: 缓存 ccache（managed_components 不进缓存，见上方事故注释）
+        uses: actions/cache@v4
+        with:
+          path: /root/.ccache
+          key: ccache-${{ inputs.idf_version || 'v5.5.1' }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ inputs.idf_version || 'v5.5.1' }}-
+
+      # 防御第二层：旧 key 的缓存里存过整棵 managed_components（含那份 9.6 的 lvgl），
+      # 只要有任何一条旧缓存被恢复回来，这里一律删掉，让它按锁文件重新下载。
+      - name: 清掉任何被缓存带回来的 managed_components
+        run: |
+          set -e
+          if [ -d "$PROJECT_DIR/managed_components" ]; then
+            echo "::warning::缓存里带回了 managed_components，删除后按 dependencies.lock 重新下载"
+            ls "$PROJECT_DIR/managed_components" | head -5
+            rm -rf "$PROJECT_DIR/managed_components"
+          else
+            echo "无 managed_components（正常：组件树每次干净下载）"
+          fi
+
+      # ⚠️ sdkconfig 与 build/ **刻意不进缓存**：runner 是干净环境，
+      #    sdkconfig 每次由 idf.py set-target 从 sdkconfig.defaults + Kconfig
+      #    重新生成。若把本地那份 build/（含指向第三方 OTA 的 sdkconfig）
+      #    缓存进来，坏配置会被静默烧进固件 —— 宁可每次多花几十秒重新生成。
+
+      # ⚠️ LVGL 走 override_path，**必须**在 set-target 之前把本地副本准备好。
+      #
+      # 为什么不用版本约束（2026-10-23 白屏事故的最终结论）：
+      #   清单里写 ==9.3.0 语义上只匹配 9.3.0，但组件管理器在
+      #   "Manifest files have changed, solving dependencies." 的重新求解路径上
+      #   把这条约束丢了，只剩 esp_lvgl_port 的 >=8,<10，于是每次解析到注册表
+      #   最新版 9.6.0~1 并覆盖已落盘的 9.3.0（run 39910735989 / 39911711545
+      #   两次复现，后者清单里已经写着 ==9.3.0 仍被抬走）。
+      #   9.6 的 lv_font_t 是 44 字节且字段重排，cbin 字库按 9.3 布局生成，
+      #   cbin_font_create 盲拷 sizeof(lv_font_t) ⇒ dsc 空指针 / line_height=36
+      #   ⇒ 字形零命中 ⇒ 白屏。
+      # override_path 指向本地目录时管理器走 LocalSource，根本不去注册表。
+      - name: 准备 LVGL 9.3.0 本地副本（override_path 的源）
+        run: |
+          set -e
+          python3 tools/fetch_lvgl.py
+          echo "--- 校验 override 源 ---"
+          grep -m1 '^version:' third_party/lvgl/idf_component.yml
+          grep -E 'LVGL_VERSION_(MAJOR|MINOR|PATCH)' third_party/lvgl/lv_version.h
+          test ! -e third_party/lvgl/include/lvgl/lvgl.h \
+            || { echo "::error::third_party/lvgl 是 9.6+ 的目录形态"; exit 1; }
+
+      - name: set-target（生成 sdkconfig）
+        shell: bash
+        run: |
+          set -e
+          . "$IDF_PATH/export.sh"
+          cd "$PROJECT_DIR"
+          idf.py set-target "$IDF_TARGET"
+          grep -E 'CONFIG_BOARD_TYPE|CONFIG_ELDER_SERVER_URL|CONFIG_USE_EMOTE|CONFIG_SPIRAM' sdkconfig | head -12 || true
+
+      # ⚠️ 组件树闸门（2026-10-23 白屏事故的机械防线）。
+      # 改用 override_path 后 lvgl 是 LocalSource（用原地目录，**不拷进**
+      # managed_components），所以判据变成：
+      #   ① managed_components/lvgl__lvgl **不该存在** —— 存在就说明 override_path
+      #      没生效、管理器又去注册表下载了（那就会是 9.6）。
+      #   ② override 源 third_party/lvgl 必须是 9.3.0：lv_version.h 三个宏 + 目录形态。
+      #   ③ 清单里 lvgl 必须带 override_path 且版本 ==9.3.0（防止有人改回去）。
+      - name: 组件树自检（lvgl 必须来自 override_path，且是 9.3.0）
+        shell: bash
+        run: |
+          set -e
+          cd "$PROJECT_DIR"
+
+          # ③ 清单必须走 override_path
+          if ! grep -A3 -E '^  lvgl/lvgl:' main/idf_component.yml | grep -q 'override_path:'; then
+            echo "::error::main/idf_component.yml 的 lvgl 没有 override_path —— 会退回注册表解析，"
+            echo "::error::求解器会把版本抬到 9.6.0~1（见该行上方长注释）。"
+            exit 1
+          fi
+          echo "清单 lvgl 声明："
+          grep -A3 -E '^  lvgl/lvgl:' main/idf_component.yml | sed 's/^/    /'
+
+          # ① override_path 生效的判据：managed_components 里不该有 lvgl
+          if [ -d managed_components/lvgl__lvgl ]; then
+            echo "::error::managed_components/lvgl__lvgl 存在 —— override_path 没生效，"
+            echo "::error::管理器又去注册表下载了（内容会是 9.6，白屏根因复现）。"
+            grep -m1 '^version:' managed_components/lvgl__lvgl/idf_component.yml || true
+            exit 1
+          fi
+          echo "managed_components 里没有 lvgl（正确：走 override_path）"
+
+          # ② override 源的真实版本（相对 PROJECT_DIR=firmware/xiaozhi 往上两级是仓库根）
+          SRC=../../third_party/lvgl
+          test -d "$SRC" || { echo "::error::找不到 override 源 $SRC（tools/fetch_lvgl.py 没跑？）"; exit 1; }
+          VH=$SRC/lv_version.h
+          test -f "$VH" || { echo "::error::找不到 $VH"; exit 1; }
+          MAJ=$(awk '/LVGL_VERSION_MAJOR/{print $3}' "$VH")
+          MIN=$(awk '/LVGL_VERSION_MINOR/{print $3}' "$VH")
+          PAT=$(awk '/LVGL_VERSION_PATCH/{print $3}' "$VH")
+          HAVE="$MAJ.$MIN.$PAT"
+          echo "override 源 $SRC 的 lv_version.h = $HAVE"
+          if [ "$HAVE" != "9.3.0" ]; then
+            echo "::error::override 源里的 LVGL 是 $HAVE，不是 9.3.0 —— 白屏根因会复现。"
+            exit 1
+          fi
+          if [ -e "$SRC/include/lvgl/lvgl.h" ]; then
+            echo "::error::$SRC 是 9.6+ 的目录形态（存在 include/lvgl/lvgl.h）"
+            exit 1
+          fi
+
+          echo "OK: lvgl 来自 override_path，lv_version.h = $HAVE，无 include/lvgl/ 层"
+
+
+      # ⚠️ 第二次自检，位置在 set-target **之后**。
+      #
+      # 2026-10-19 CI 失败的真因：第一次自检排在 set-target 之前，
+      # 而 `build/config/sdkconfig.h` 正是 set-target 才生成的 ⇒ CI 干净环境下
+      # 该文件必然不存在 ⇒ C3b 判「缺文件」⇒ --strict 把它当失败 ⇒
+      # **编译根本没开始就被自检拦下**。
+      #
+      # 这次复检有真实判据可查：
+      #   * C1 现在能查 sdkconfig 残留冲突（第一次自检时 sdkconfig 还不存在）
+      #   * C3b 能确认 CONFIG_IDF_TARGET 真是 esp32s3，而不是默认的 esp32
+      #     ——后者曾导致 esp_video 的 rule 把摄像头组件判成无用、编出烧上去
+      #       不能用的固件，而且全程不报错
+      - name: 编译前配置自检（set-target 后复检）
+        run: |
+          set -e
+          python3 tools/prebuild_check.py --strict
+
+      - name: 编译
+        shell: bash
+        env:
+          IDF_CCACHE_ENABLE: '1'
+        run: |
+          # ⚠️ 必须 pipefail：idf.py build | tail 时管道退出码取自 tail(0)，
+          #    会把构建失败吞掉，导致后续步骤才莫名失败、看不到真正的错误。
+          set -eo pipefail
+          . "$IDF_PATH/export.sh"
+          cd "$PROJECT_DIR"
+          idf.py build 2>&1 | tee build/ci-build.log | tail -120
+          echo "=== 产物 ==="
+          ls -lh build/*.bin build/bootloader/*.bin build/partition_table/*.bin 2>/dev/null || true
+
+      # ⚠️ 2026-11-04 两次「唤醒即重启」的教训：静态门禁跑在 build **之前**，
+      #    那时 managed_components/ 还没拉下来（而且它是 .gitignore 的），
+      #    拿不到 .a 就只能靠注释断言"库里没有算法降噪"。注释不是判据。
+      #    这一步在 build 之后直接读符号表：降噪只有 NSNet2 模型、没有
+      #    ns_create/ns_pro_create，而 AGC 有 esp_agc —— 让产物自己作证。
+      - name: esp-sr 库能力校验（降噪不可用 / AGC 有实现）
+        run: python3 tools/smoke_esp_sr_ns_libs.py
+
+      # ⚠️ 2026-10-23 假绿事故：DS1302 时钟 + WS2812 彩灯的配置写进了
+      # `firmware/xiaozhi/sdkconfig.defaults`，但那个文件的 elder 段每次都被
+      # tools/merge_to_xiaozhi.py 用 SDKCONFIG_OVERLAY **整块重写** ⇒ CI 上
+      # 变回 RTC=n / RGB=n，rtc_ds1302.c 的 380 行被 #if 整块跳过（剩下的空桩
+      # 由 rtc.c 提供同名符号，链接期毫无异常），构建一路绿灯、产物里连
+      # "DS1302" 这个字符串都没有。**编译成功不等于功能编进去了。**
+      # 这道断言只读编译真正读到的 build/config/sdkconfig.h，不看配置源头。
+      - name: 断言 elder 开关真的编进了固件配置
+        run: |
+          set -e
+          python3 tools/check_built_config.py
+
+      # 体积排名（只读报告，不参与判定）。
+      # 为什么必须有：删「用不到的代码」如果只按组件名或印象猜，十次有八次删错
+      # 对象 —— 体积几乎不动、功能却回归了。这份排名直接给出谁在占地方，
+      # 同时写进 job summary，省得每次下整份日志翻。
+      - name: 固件体积报告（组件排名）
+        shell: bash
+        run: |
+          set -eo pipefail
+          . "$IDF_PATH/export.sh"
+          cd "$PROJECT_DIR"
+          idf.py size-components 2>&1 | tee build/size-components.txt > /dev/null
+          echo "=== 组件占用排名（前 45 行）==="
+          head -45 build/size-components.txt
+          echo
+          echo "=== app / assets 分区占用 ==="
+          python3 - <<'PY'
+          import pathlib
+          app = sorted(pathlib.Path('build').rglob('xiaozhi.bin'))
+          if app:
+              n = app[0].stat().st_size
+              print(f'  xiaozhi.bin      {n:>9,d} B   app 分区 4,128,768 B   余量 {4128768-n:,d} B ({(4128768-n)*100/4128768:.1f}%)')
+          for p in ('generated_assets.bin',):
+              f = pathlib.Path('build') / p
+              if f.exists():
+                  n = f.stat().st_size
+                  print(f'  {p:16s}  {n:>9,d} B   assets 分区 8,388,608 B  余量 {8388608-n:,d} B')
+          PY
+          {
+            echo '### 固件体积（size-components 前 45 行）'
+            echo '```'
+            head -45 build/size-components.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ⚠️ **产物级断言**：只断言"编译成功"正是 2026-10-19 那次事故能漏过去的
+      # 直接原因 —— 源码改了、编译也绿，但二进制里没有新代码，用户烧完发现行为
+      # 一点没变，而所有日志/CI 都是绿的。这里直接对 .bin 做字节检索。
+      - name: 产物自检（新代码确实进了固件）
+        shell: bash
+        run: |
+          set -e
+          cd "$PROJECT_DIR"
+          python3 - <<'PY'
+          import pathlib, sys
+          bins = sorted(pathlib.Path('build').rglob('xiaozhi.bin'))
+          if not bins:
+              sys.exit('找不到 build/**/xiaozhi.bin')
+          data = bins[0].read_bytes()
+          # 7 位激活码的屏显格式串（elder_bind_guide.cc::show_guide）
+          needle = '激活码\n%s\n%s'.encode()
+          if needle not in data:
+              sys.exit('固件里检索不到屏显新格式串 ⇒ 改的代码没编进去（不是编译失败，是没生效）')
+          # 反面：旧 13 位实现的格式串必须已经不存在
+          if '%s\n激活码 %s'.encode() in data:
+              sys.exit('固件里仍有旧的 ShowNotification 格式串 ⇒ 注入副本是旧版')
+          print(f'产物自检通过：{bins[0]} {len(data)} bytes')
+
+          # ---- 唤醒模型必须**真在产物里**（2026-10-20 回归上游后改判据）----
+          # 2026-10-20：用户拍板回归上游小智，唤醒词=「你好小智」，离线命令词全删。
+          # 判据从「mn7_cn + wn9_nihaoxiaoan」改为「wn9_nihaoxiaozhi」（上游模型）。
+          # 不能只查配置：build_default_assets.py 打包条件是
+          #   use_esp_wake_word or use_afe_wake_word
+          # 配置说开、产物里没有 —— 是「配置自检全绿但引擎拿不到模型」的典型形态。
+          assets = sorted(pathlib.Path('build').rglob('generated_assets.bin'))
+          if not assets:
+              sys.exit('找不到 build/**/generated_assets.bin ⇒ 无从校验唤醒模型')
+          adata = assets[0].read_bytes()
+          for pat, why in ((b'wn9_nihaoxiaozhi', 'WakeNet「你好小智」唤醒模型'),):
+              if pat not in adata:
+                  sys.exit(
+                      f'assets 里检索不到 {pat.decode()} ⇒ {why}没被打包进去。'
+                      f'注意：这不是编译失败，是配置自检全绿但引擎拿不到模型。'
+                  )
+          # 反向守卫：自研「你好小安」模型不得再进产物（回归上游后若又切回去要吵出来）
+          if b'wn9_nihaoxiaoan' in adata:
+              sys.exit('assets 里仍有 wn9_nihaoxiaoan（你好小安）⇒ 与回归上游方向相反，请检查 sdkconfig')
+          print(f'唤醒模型自检通过：{assets[0].name} 含 wn9_nihaoxiaozhi（{len(adata)} bytes）')
+
+          # ---- 外部时钟 / 彩灯必须**真编进产物**（2026-10-23 假绿事故）----
+          # check_built_config.py 只断言 sdkconfig.h 里开关是 1；这里再往下扎
+          # 一层：开关为 1 时，对应源文件的**独有字符串**必须在 .bin 里。
+          # 为什么两层都要 —— 开关对、但 #if 条件写错时，只有搜二进制能发现。
+          # 判据必须用「只有启用分支才有」的字符串：
+          #   · RGB 启用分支有 "WS2812 ready on GPIO"，关闭分支有 "未启用 WS2812"；
+          #   · TAG "elder.rgb" 在 #if **外面**，两种形态都有，不能当判据。
+          hdr = pathlib.Path('build/config/sdkconfig.h').read_text(errors='replace')
+          def _on(sym):
+              return f'#define {sym} 1' in hdr
+
+          if _on('CONFIG_ELDER_RTC_ENABLE'):
+              if _on('CONFIG_ELDER_RTC_DRIVER_DS1302'):
+                  if b'elder.rtc.ds1302' not in data:
+                      sys.exit('CONFIG_ELDER_RTC_DRIVER_DS1302=1，但 xiaozhi.bin 里'
+                               '没有 DS1302 后端的 TAG ⇒ rtc_ds1302.c 被 #if 整块'
+                               '跳过，时钟芯片等于没驱动（构建却是绿的）')
+              elif b'DS3231' not in data:
+                  sys.exit('CONFIG_ELDER_RTC_ENABLE=1 但产物里既没有 DS1302 也没有'
+                           ' DS3231 后端的字符串 ⇒ 编进去的是空桩')
+              print('RTC 后端自检通过：产物与编译配置一致')
+          else:
+              print('RTC 未启用（跳过后端自检）')
+
+          if _on('CONFIG_ELDER_ENABLE_RGB'):
+              if b'WS2812 ready on GPIO' not in data:
+                  sys.exit('CONFIG_ELDER_ENABLE_RGB=1，但 xiaozhi.bin 里没有 '
+                           '"WS2812 ready on GPIO" ⇒ rgb.c 走了未启用分支，彩灯不会亮')
+              print('WS2812 自检通过：启用分支已编入')
+          else:
+              if b'\xe6\x9c\xaa\xe5\x90\xaf\xe7\x94\xa8 WS2812' not in data:
+                  print('提示：RGB 关闭但产物里也找不到关闭分支的日志串（可能是被优化掉了）')
+              print('WS2812 未启用（跳过启用分支自检）')
+          PY
+
+      - name: 校验 OTA 地址指向本项目服务端
+        shell: bash
+        run: |
+          set -e
+          cd "$PROJECT_DIR"
+          # CONFIG_OTA_URL 默认值在 main/Kconfig.projbuild（https://152.136.230.132/api/voice/ota）。
+          # 本工作流只覆盖 CONFIG_ELDER_SERVER_URL，不动 OTA_URL —— 这里是把关：
+          # 万一将来有人改掉默认值或 sdkconfig.defaults 里覆盖了它，构建日志必须当场可见。
+          # sdkconfig 是 set-target 刚生成的新文件，不含本机历史构建的残留。
+          #
+          # ⚠️⚠️ 2026-10-18 事故：本步骤曾**只打 ::warning:** —— 一次构建里
+          #   CONFIG_OTA_URL = https://voice.25088866.xyz/api/voice/ota
+          #   （正确域名 voice.250886.xyz 多了一个 8），warning 打完 job 照绿、
+          #   用户照下固件，设备全连去一个不存在的域名，静默失声。
+          #   **warning 在绿色流水线里等于不存在**，故升级为失败即红：
+          #   只放行 ①本项目 IP ②本项目域名 ③明文 http（仅可能是内网联调），其余一律 exit 1。
+          OTA="$(grep -E '^CONFIG_OTA_URL=' sdkconfig | head -1 | cut -d= -f2- | tr -d '"' || true)"
+          if [ -z "$OTA" ]; then
+            # sdkconfig 没落显式行 ⇒ 生效值是 Kconfig.projbuild 的 default。
+            # 把默认值也抓来一起校验，堵住"只改 Kconfig 默认值"的漏网形态。
+            OTA="$(grep -A3 '^config OTA_URL' main/Kconfig.projbuild \
+                    | grep -m1 'default' | sed 's/.*default "//; s/".*//' || true)"
+            echo "CONFIG_OTA_URL 未在 sdkconfig 显式设置 -> Kconfig.projbuild 默认值：${OTA:-<解析失败>}"
+          else
+            echo "CONFIG_OTA_URL = $OTA"
+          fi
+          case "$OTA" in
+            https://152.136.230.132/*)
+              echo "OTA 地址指向本项目服务端（IP 直连），OK" ;;
+            https://voice.250886.xyz/*)
+              echo "OTA 地址指向本项目服务端（域名，备案恢复后的形态），OK" ;;
+            http://*)
+              # 明文 http 只可能是内网/本机联调（公网 OTA 必须 https）。放行但大声标注。
+              echo "::warning::OTA 地址是明文 http（$OTA）—— 仅限内网联调，别让它流出到出厂固件" ;;
+            *)
+              echo "::error::CONFIG_OTA_URL 既不是本项目 IP（https://152.136.230.132/...）/域名（https://voice.250886.xyz/...）也不是内网 http 地址（当前：${OTA:-<空>}）"
+              echo "::error::2026-10-18 事故形态：错误域名静默烧进固件而 job 照绿。构建中止。"
+              echo "::error::确需指向别处：先改 main/Kconfig.projbuild 或 sdkconfig.defaults，并同步更新本校验与 docs/DEPLOY.md。"
+              exit 1 ;;
+          esac
+
+      # 失败时把真正的编译错误打出来（上面的 tail -120 可能被 LVGL 的 #warning 刷屏盖住）
+      - name: 输出编译错误（失败时）
+        if: failure()
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          echo "=== 从完整日志中提取错误 ==="
+          grep -nE "^FAILED:|error:|undefined reference|No such file or directory|collect2: error" build/ci-build.log 2>/dev/null | head -60 || true
+          echo "=== idf.py 控制台日志 ==="
+          grep -nE "^FAILED:|error:|undefined reference" build/log/idf_py_stdout_output_* 2>/dev/null | head -40 || true
+
+      - name: 生成单文件烧录镜像
+        shell: bash
+        run: |
+          set -e
+          . "$IDF_PATH/export.sh"
+          cd "$PROJECT_DIR"
+          # ⚠️⚠️ `-o` 后面**不能**带 build/ 前缀。
+          # idf.py merge-bin 内部会先 chdir 到 build 目录再调 esptool（日志里
+          # 明确打印 "Running merge_bin in directory .../firmware/xiaozhi/build"），
+          # 于是 `-o build/merged-flash.bin` 被解析成 build/build/merged-flash.bin，
+          # 父目录不存在 ⇒ esptool 抛 FileNotFoundError、退出码 1。
+          # 这个失败曾被 `|| echo warning` 吞掉，而后 summary 无条件写着
+          # 「烧录用这一个 elder-firmware-esp32s3-merged-flash.bin」——
+          # **用户按提示去下载，文件根本不存在**。绿灯 + 不存在的文件 = 最坏的一种假绿。
+          # 现在：失败即失败，不再吞。
+          idf.py merge-bin -o merged-flash.bin
+          test -s build/merged-flash.bin || {
+            echo "::error::merged-flash.bin 未生成，单文件烧录镜像不可用"
+            exit 1
+          }
+          echo "merged-flash.bin = $(stat -c%s build/merged-flash.bin) 字节"
+
+      # ⚠️⚠️ **合并镜像自检**：上面「产物自检」是在 build/**/xiaozhi.bin 上做
+      #   **串检索（presence）**，它对「偏移错位」天然零鉴别力 —— 串放错位置也照样
+      #   在，断言照样绿。而用户烧的是合并镜像。两种静默失败必须分开抓：
+      #     A. merge 读到旧/别人的 xiaozhi.bin（缓存、并发、路径串了）→ 串检索能抓
+      #     B. 读对了但 app 偏移错位 / flasher_args 被改     → 串检索**抓不到**
+      #   所以这里不做串检索，做**按 flasher_args.json 声明的偏移逐字节比对**。
+      #   跟着 flasher_args.json 走、不硬编码 0x20000：merge-bin 本身就是读这个
+      #   文件拼的，用同一个源判定，才不至于「断言和拼装各说一套」。
+      #
+      #   ⚠️ 校验**全部** flash_files 段，不止 app：assets（语音资源）段换回旧版
+      #   是最难查的一类 —— 固件逻辑全对、代码全对，但语音资源是旧的，表现为
+      #   「行为怪但一切看起来都对」。只比 app 段会放过它。
+      #
+      #   ⚠️⚠️ 光比 `merged[off:off+len(want)] == want` 仍是**前缀比对**：
+      #   want 被截断（比如 merge 读到一个只写了一半的文件）时前缀照样相等，
+      #   断言照样绿 —— 而步骤名写着「逐字节一致」，**名字比行为强**正是这一轮
+      #   反复栽的形态。故补一条：本段结束到下一段起点之间的填充必须全是 0xFF。
+      #   esptool merge-bin 的填充值就是 0xFF（已在真实产物上逐段实测：各间隙
+      #   非 0xFF 字节数为 0），所以「有非 0xFF 残留」只可能是 app 被截断后
+      #   后面还留着别的数据。
+      #
+      #   ⚠️ 本闸门只能发现「合并镜像与 build/ 源文件不一致」。以下两类发现不了，
+      #   因为它的参照物只有输入本身，没有产物之外的锚点：
+      #     ① 源文件与镜像**一致地**被损坏（构建期源就坏了，merge 忠实传递）：
+      #        源、镜像、长度、偏移、内容五个维度全部自洽，与"基准"无法区分。
+      #     ② 截断落在"真实内容恰好等于填充值 0xFF"的区域：
+      #        ota_data_initial.bin 整段 8192B 全是 0xFF、partition-table.bin 尾
+      #        2848B 是 0xFF，截掉后原地留下的填充与真值逐字节相同。
+      #   ② 里这两段能关，是因为**长度由 ESP-IDF 规范钉死**（分区表恒 0xC00、
+      #   ota_data_initial 恒 0x2000）—— 规范常量就是产物之外的锚点，
+      #   见下面 FIXED_LEN。其余段长度随构建变，没有这种锚点。
+      #   ① 要闭合需引入产物之外的尺寸锚点（app 有 ESP image header 可用，
+      #   assets 无任何内部锚点）—— 属于生成端职责，不在本步骤反推。
+      #   **刻意只闭合能闭合的、明说关不掉的**：部分闭合会制造"这一维已覆盖"
+      #   的错觉，比不闭合更危险。
+      - name: 合并镜像自检（各段与 build/ 源文件逐字节一致）
+        shell: bash
+        run: |
+          set -e
+          cd "$PROJECT_DIR"
+          python3 - <<'PY'
+          import json, pathlib, sys
+          b = pathlib.Path('build')
+          args = json.loads((b / 'flasher_args.json').read_text())
+          merged = (b / 'merged-flash.bin').read_bytes()
+          segs = sorted((int(o, 16), f) for o, f in args['flash_files'].items())
+          #: ESP-IDF 规范里**长度固定**的段。间隙全 0xFF 这条不变量有个盲区：
+          #  若某段内容本身就以 0xFF 结尾（ota_data_initial 整段都是 0xFF，
+          #  分区表的尾部也是），把它截断后「前缀相等 + 间隙全 0xFF」两条都成立
+          #  ⇒ 截断被静默放过。这两段长度是规范钉死的，直接按常量判。
+          #  其余段（bootloader / app / assets）长度随构建变，没有独立真源，
+          #  **盲区无法消除** —— 见本步骤末尾的已知边界说明。
+          FIXED_LEN = {'partition-table.bin': 0xC00, 'ota_data_initial.bin': 0x2000}
+          bad, checked = [], 0
+          for i, (off, fname) in enumerate(segs):
+              f = b / fname
+              if not f.exists():
+                  bad.append(f'{fname}: 源文件不存在'); continue
+              want = f.read_bytes()
+              if not want:
+                  # 空源文件：`merged[off:off] == b''` 恒成立，会一路绿到底
+                  bad.append(f'{fname}: 源文件为空（0 字节）'); continue
+              base = pathlib.PurePosixPath(fname).name
+              if base in FIXED_LEN and len(want) != FIXED_LEN[base]:
+                  bad.append(f'{fname}: 长度 {len(want)} != 规范 {FIXED_LEN[base]:#x}'
+                             f'（若 IDF 改了规范请更新 FIXED_LEN）'); continue
+              if len(merged) < off + len(want):
+                  bad.append(f'{fname}: 合并镜像太短（{len(merged)} < {off:#x}+{len(want)}）'); continue
+              if merged[off:off + len(want)] != want:
+                  bad.append(f'{fname}: {off:#x} 处与源文件不一致'); continue
+              # 截断防线：本段之后到下一段之前必须是纯 0xFF 填充
+              nxt = segs[i + 1][0] if i + 1 < len(segs) else len(merged)
+              end = off + len(want)
+              if end > nxt:
+                  # 段重叠：不静默跳过。重叠说明 flasher_args 与分区表已经不自洽，
+                  # 此时「比对了通过」没有意义 —— 必须红。
+                  bad.append(f'{fname}: 段区间 {off:#x}..{end:#x} 越过下一段起点 {nxt:#x}（段重叠）')
+                  continue
+              gap = merged[end:nxt]
+              non_ff = len(gap) - gap.count(0xFF)
+              if non_ff:
+                  # 把**实际字节**打出来：截断与「esptool 改了填充约定」会报同一句话，
+                  # 但修法完全相反（前者产物坏了要重烧，后者要改本闸门）。只给非 0xFF
+                  # 的字节数，看日志的人无从区分这两种情况。
+                  uniq = sorted(set(gap))[:4]
+                  bad.append(f'{fname}: {end:#x}..{nxt:#x} 非 0xFF 填充'
+                             f'（{len(gap)} 字节，实际字节 {uniq}）'
+                             f' —— 源文件疑似被截断；若为 [0] 则是填充策略变了')
+                  continue
+              checked += 1
+              print(f'  OK {fname:34s} {len(want):>9d} 字节 @ {off:#x}  (间隙 {len(gap)}B 全 0xFF)')
+          if bad:
+              sys.exit('合并镜像与源文件不一致 ⇒ 偏移错位 / 段被截断 / merge-bin 读到旧文件：\n  '
+                       + '\n  '.join(bad))
+          print(f'全部 {checked} 段逐字节一致且间隙纯 0xFF，合并镜像总长 {len(merged)} 字节')
+          print('')
+          print('已知边界（不要假装本闸门能覆盖）：')
+          print('  bootloader / app / assets 三段长度随构建变化，没有独立真源，')
+          print('  因此「该段尾部本身就是 0xFF 时被截断」无法检出。')
+          print('  要彻底消除，需要 esptool 输出各段真实长度（上游不支持），')
+          print('  或改为自建合并镜像并逐段比对（同样受此限）。')
+          PY
+
+      - name: 整理产物
+        if: always()
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cd "$PROJECT_DIR"
+          cp -v build/bootloader/bootloader.bin        "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          cp -v build/partition_table/partition-table.bin "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          cp -v build/ota_data_initial.bin             "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          cp -v build/generated_assets.bin             "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          # 单文件烧录镜像：改名成一眼能认出的名字（artifact 里散落一堆 bin 时，
+          # 用户最容易搞错的就是"该烧哪个"）。flasher_args.json 不引用它，改名安全。
+          # ⚠️ 这一步是**硬校验**：merged 镜像是用户日常唯一要烧的文件，
+          # 它不在就说明上面的步骤出了问题，必须让 job 红掉而不是静默交付一堆散件。
+          if [ ! -s build/merged-flash.bin ]; then
+            echo "::error::build/merged-flash.bin 不存在 —— 不再产出只含散件的 artifact"
+            echo "::error::（曾经发生：job 绿、summary 让用户下一个从未生成的文件）"
+            exit 1
+          fi
+          cp -v build/merged-flash.bin \
+               "$GITHUB_WORKSPACE/out/elder-firmware-esp32s3-merged-flash.bin"
+          cp -v build/flasher_args.json                "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          # 链接映射表：串口崩溃只有一串裸地址（`Backtrace: 0x4205d86a:0x3fcdbda0 ...`），
+          # 没有 .map 就只能靠猜是哪个函数崩的。
+          # 2026-11-04 就吃过这个亏：AGC 和 NS 同一次提交里上线，设备唤醒必重启，
+          # 手里只有地址、没有符号表 ⇒ 只能"猜"是 NS 空指针，猜错就要再让用户重启一次。
+          # .map 只有几 MB，随 artifact 下发，下次崩溃 5 分钟就能定位到函数。
+          cp -v build/xiaozhi.map                      "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+          # 应用镜像文件名随工程名变化，统一抓取。
+          # ⚠️ 必须排除 merged-flash.bin：它就在 build/ 根下，不排除会被再拷一份，
+          #    artifact 里于是出现两个 12.4MB 的同内容大文件（其中一个还叫模糊的名字），
+          #    用户「该烧哪个」的困惑正是这么来的。合并镜像上面已按固定名拷过。
+          find build -maxdepth 1 -name "*.bin" \
+               ! -name "generated_assets.bin" ! -name "ota_data_initial.bin" \
+               ! -name "merged-flash.bin" -exec cp -v {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
+          echo "=== 收集到的产物 ==="
+          ls -lh "$GITHUB_WORKSPACE/out" || true
+          test -n "$(ls -A "$GITHUB_WORKSPACE/out")" || { echo "::error::未收集到任何 bin"; exit 1; }
+
+      # ⚠️ **最终上传件自检**：上面那道「产物自检」在 merge-bin 之前、且只查
+      #    build/**/xiaozhi.bin —— 它证明「编译出的应用镜像里有新代码」，
+      #    但用户真正烧的是 out/elder-firmware-esp32s3-merged-flash.bin。
+      #    这两者之间还隔着一次 esptool 合并，历史上恰恰在这一段出过事
+      #    （合并镜像没生成 / 拷错文件 / 用户下到散件）。所以这里对
+      #    **即将被 upload-artifact 打包的那份字节**再断言一遍。
+      - name: 产物自检（最终上传的合并镜像）
+        shell: bash
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/out"
+          python3 - <<'PY'
+          import pathlib, sys
+          merged = pathlib.Path('elder-firmware-esp32s3-merged-flash.bin')
+          if not merged.exists() or merged.stat().st_size == 0:
+              sys.exit('最终上传件 elder-firmware-esp32s3-merged-flash.bin 不存在或为空')
+          data = merged.read_bytes()
+          needle = '激活码\n%s\n%s'.encode()
+          if needle not in data:
+              sys.exit('合并镜像里检索不到屏显新格式串 ⇒ 用户烧的那份文件里没有这次修复')
+          if '%s\n激活码 %s'.encode() in data:
+              sys.exit('合并镜像里仍有旧的 ShowNotification 格式串 ⇒ 合并进来的是旧应用镜像')
+          # 偏移级一致性由上面「合并镜像自检（app 段逐字节一致）」负责。
+          # 这里刻意**不再**做 `app_bytes in data` 的包含性判断：它和串检索同族，
+          # 偏移错位时仍然成立，只会给人「已经校验过了」的错觉。
+          print(f'最终上传件自检通过：{merged.name} {len(data)} 字节')
+          PY
+
+      # ⚠️ 交付的 flasher_args.json 必须**路径可解析**。
+      #   「整理产物」把 bootloader/ 与 partition_table/ 两个子目录里的文件**平铺**
+      #   拷进 out/，而 json 里仍写着 `bootloader/bootloader.bin`、
+      #   `partition_table/partition-table.bin` ⇒ 用户照 json 烧会找不到文件，
+      #   而 README 里那句「其余文件是按 flasher_args.json 分地址烧写的备选」
+      #   就成了假话（与「让用户去下一个从未生成的文件」同一族）。
+      #
+      #   ⚠️ 必须同时改**嵌套子对象**：json 里除了 flash_files，还有
+      #   bootloader / app / partition-table / otadata / assets 五个子对象
+      #   各自带 `file` 字段。只改 flash_files 会让 json **内部自相矛盾**
+      #   （同一段两处路径不同），比不改更难查。
+      #
+      #   位置**必须在「生成 SHA256SUMS」之前**：否则清单哈希的是改写前的 json，
+      #   用户拿清单对账会对不上。
+      - name: 重写交付的 flasher_args.json（平铺布局下路径须可解析）
+        shell: bash
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/out"
+          python3 - <<'PY'
+          import json, pathlib, sys
+          j = pathlib.Path('flasher_args.json')
+          if not j.exists():
+              sys.exit('out/flasher_args.json 不存在 —— 整理产物步骤未拷入')
+          args = json.loads(j.read_text(encoding='utf-8'))
+          known = set(args['flash_files'].values())
+          def rewrite(o):
+              if isinstance(o, dict):
+                  return {k: rewrite(v) for k, v in o.items()}
+              if isinstance(o, list):
+                  return [rewrite(v) for v in o]
+              if isinstance(o, str) and o in known:
+                  return pathlib.PurePosixPath(o).name
+              return o
+          new = rewrite(args)
+          j.write_text(json.dumps(new, indent=4, ensure_ascii=False), encoding='utf-8')
+          missing = sorted(p for p in set(new['flash_files'].values())
+                           if not pathlib.Path(p).exists())
+          if missing:
+              sys.exit(f'重写后仍有不可解析路径：{missing}')
+          print('flasher_args.json 已按平铺布局重写，'
+                f'{len(new["flash_files"])} 段路径全部可解析')
+          for k in ('bootloader', 'app', 'partition-table', 'otadata', 'assets'):
+              sub = new.get(k)
+              if isinstance(sub, dict) and 'file' in sub:
+                  ok = pathlib.Path(sub['file']).exists()
+                  print(f'  子对象 {k:16s} -> {sub["file"]:28s} exists={ok}')
+          PY
+
+      - name: 生成 SHA256SUMS（用户烧录前对账）
+        shell: bash
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/out"
+          # job summary 里只印 16 位截断值，用户没法拿它和本地 sha256 对账
+          # （sha256sum 出来是 64 位）。这里给一份完整摘要文件，随 artifact 一起下发。
+          #
+          # ⚠️ 不能写 `sha256sum * > SHA256SUMS.txt`：`*` 展开**先于**重定向，
+          #   重跑时 SHA256SUMS.txt 已在 glob 结果里 ⇒ 它被算进自己的清单
+          #   （内容每跑一次都变，且是自我指涉）。显式跳过自己，先写临时文件再改名。
+          : > /tmp/SHA256SUMS.txt
+          for f in *; do
+            [ -f "$f" ] || continue
+            [ "$f" = "SHA256SUMS.txt" ] && continue
+            sha256sum "$f" >> /tmp/SHA256SUMS.txt
+          done
+          mv /tmp/SHA256SUMS.txt SHA256SUMS.txt
+          # 空清单会静默交付一个「什么都没有」的对账文件 —— 用户以为有校验，
+          # 实际 `sha256sum -c` 什么也不验。必须红。
+          test -s SHA256SUMS.txt || { echo "::error::out/ 无可校验文件"; exit 1; }
+          cat SHA256SUMS.txt
+
+      - name: 汇总产物信息（job summary）
+        if: always()
+        shell: bash
+        run: |
+          # 名字/大小/校验和打进 job summary：用户不用下载就能确认下对了文件，
+          # 也能跟本地 esptool 烧录前的 md5 对账。
+          # ⚠️ 校验和必须打**完整 64 位**：曾经只 `cut -c1-16`，用户本地
+          #    `sha256sum` 出来的 64 位没法直接比对（得手工截断），等于给了个
+          #    不可用的对账工具 —— 而「用户到底烧了哪个文件」正是本轮事故里
+          #    最需要回答的问题。完整值同时落进 out/SHA256SUMS.txt 随 artifact 下发。
+          cd "$GITHUB_WORKSPACE/out" 2>/dev/null || exit 0
+          {
+            echo "### ESP32-S3 固件产物（artifact: elder-firmware-esp32s3）"
+            echo
+            echo "| 文件 | 字节数 | SHA256 |"
+            echo "| --- | --- | --- |"
+            for f in *; do
+              [ -f "$f" ] || continue
+              # SHA256SUMS.txt 由上一步生成，别把它自己也列进表里（自我指涉）
+              [ "$f" = "SHA256SUMS.txt" ] && continue
+              printf '| `%s` | %s | `%s` |\n' \
+                "$f" "$(stat -c%s "$f" 2>/dev/null || echo '?')" \
+                "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1 || echo '?')"
+            done
+            echo
+            echo "**烧录用这一个**：\`elder-firmware-esp32s3-merged-flash.bin\`（offset 0x0，esptool 单文件直烧）"
+            echo "其余文件是按 \`flasher_args.json\` 分地址烧写的备选；日常只下 merged 那个即可。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: elder-firmware-esp32s3
+          path: out/
+          retention-days: 30
+          if-no-files-found: error

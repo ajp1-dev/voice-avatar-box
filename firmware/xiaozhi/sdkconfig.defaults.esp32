@@ -1,0 +1,6 @@
+
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/v2/4m.csv"
+# 唤醒模型不在这里选：唯一真源 = sdkconfig.defaults 的 elder-companion overlay 段。
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=20

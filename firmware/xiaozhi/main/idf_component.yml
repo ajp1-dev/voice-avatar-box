@@ -1,0 +1,129 @@
+## IDF Component Manager Manifest File
+dependencies:
+  waveshare/esp_lcd_sh8601: 1.0.2
+  espressif/esp_lcd_ili9341: ==1.2.0
+  espressif/esp_lcd_gc9a01: ==2.0.1
+  espressif/esp_lcd_st77916: ^1.0.1
+  espressif/esp_lcd_axs15231b: ^1.0.0
+
+  espressif/esp_lcd_st7701:
+    version: ^1.1.4
+    rules:
+    - if: target in [esp32s3, esp32p4]
+  espressif/esp_lcd_st7796:
+    version: 1.3.5
+    rules:
+    - if: target in [esp32, esp32s2, esp32s3, esp32p4]
+  espressif/esp_lcd_spd2010: ==1.0.2
+  espressif/esp_io_expander_tca9554: ==2.0.0
+  espressif/esp_lcd_panel_io_additions: ^1.0.1
+  78/esp_lcd_nv3023: ~1.0.0
+  78/esp-wifi-connect: ~2.6.2
+  78/esp-opus-encoder: ~2.4.1
+  # 78/esp-ml307 已删除（2026-10-20）：那是「ESP 原生网络栈 + ML307/EC801E
+  # Cat.1 4G 模组」的合体包。本板是 WiFi 版，4G 那 12 个文件（at_uart /
+  # at_modem / ec801e/* / ml307/*）永远用不到。而 main 是 WHOLE_ARCHIVE
+  # 链接，只要它们在 SRCS 里就会整个塞进固件、不被 gc 回收。
+  # WiFi 侧的 7 个源文件 + 8 个头文件已搬进 main/net/（逐字未改），
+  # 见 net/README.md。
+  78/xiaozhi-fonts: '==1.5.5'   # 精确钉死，理由见下方 lvgl 处的长注释
+  espressif/led_strip: ~3.0.1
+  espressif/esp_codec_dev: ~1.5
+  espressif/esp-sr: ~2.2.0
+  espressif/button: ~4.1.3
+  espressif/knob: ^1.0.0
+  # 2026-10-22 摄像头全套删除（用户确认不用）：
+  #   · espressif/esp_video —— DVP 视频通路
+  #   · espressif/esp_image_effects —— 图像特效（全仓零消费者，纯死重 51KB）
+  #   · espressif/esp_new_jpeg —— JPEG 编解码（只有 esp32_camera.cc 用）
+  #   · espressif/esp_cam_sensor —— GC0308 传感器驱动（esp_video 的私有依赖）
+  espressif/esp_lcd_touch_ft5x06: ~1.0.7
+  espressif/esp_lcd_touch_gt911: ^1
+  espressif/esp_lcd_touch_gt1151: ^1
+  waveshare/esp_lcd_touch_cst9217: ^1.0.3
+  espressif/esp_lcd_touch_cst816s: ^1.0.6
+  # ⚠️ lvgl 必须走 override_path（本地目录），**不要**改回从注册表拉（2026-10-23 白屏事故）。
+  #
+  # 为什么不能只写版本约束：`==9.3.0` / `~9.3.0` / `9.3.0` 三种写法语义上都只匹配
+  # 9.3.0（本机 idf-component-manager 2.5.2 实测，只有 ^9.3.0 和 >=8,<10 会匹配
+  # 9.6.0~1）。但 CI 容器里的管理器在 "Manifest files have changed, solving
+  # dependencies." 触发的**重新求解**路径上把这条约束丢了，只剩
+  # espressif/esp_lvgl_port 要求的 `>=8,<10`，于是每次解析到注册表最新版
+  # 9.6.0~1 并覆盖刚下好的 9.3.0（run 39910735989 与 39911711545 两次复现，
+  # 后者已经写着 ==9.3.0 仍然被抬走）。
+  #
+  # 后果：9.6 的 lv_font_t 是 44 字节且字段重排（dsc@0 / line_height@24），
+  # 而 78/xiaozhi-fonts 的 cbin 字库是按 9.3 布局（36 字节，dsc@24 /
+  # line_height@12）生成的二进制镜像，cbin_font_create 用 malloc_cpy 盲拷
+  # ⇒ dsc 读成空指针、line_height 读成 36 ⇒ 字形零命中 ⇒ 白屏/字幕消失/图片不显示。
+  # 且 lv_font_fmt_txt_dsc_t 在 9.3/9.6 之间也变了（cmap_num 由 9 位位域变成
+  # 完整 u16，尾部新增 are_glyphs_dynamic_loaded），glyph_dsc/cmaps 数组是 LVGL
+  # 自己按编译期结构体读的 —— 从我们这边"兼容 9.6"做不到，编译期必须就是 9.3.0。
+  #
+  # 解法：override_path 指向本地目录时组件管理器走 LocalSource，**根本不去注册表**，
+  # 也就不存在被求解器抬版本的可能。该目录由 tools/fetch_lvgl.py 准备（CI 与本机
+  # 共用，下载后按内容校验 version/lv_version.h/目录形态），不进 git。
+  # 路径相对**本清单所在目录**（firmware/xiaozhi/main/）→ 仓库根/third_party/lvgl。
+  lvgl/lvgl:
+    version: '==9.3.0'
+    override_path: '../../../third_party/lvgl'
+  esp_lvgl_port: ~2.6.0
+  espressif/esp_io_expander_tca95xx_16bit: ^2.0.0
+  # 2026-10-20 删除 emote 表情引擎及其链路依赖（用户确认「不能调用就删除」）：
+  #   · espressif2022/esp_emote_gfx —— 表情自绘引擎本体，源文件已删
+  #   · espressif2022/image_player  —— 只给 emote 的 .aaf 动画播放器用
+  #   · txp666/otto-emoji-gif-component —— 只被 boards/electron-bot 引用（本板不编译）
+  # 本产品固定走 LVGL 界面，这三者永远不会被链接进来。
+  espressif/adc_mic: ^0.2.1
+  espressif/esp_mmap_assets: '>=1.2'
+  espressif/adc_battery_estimation: ^0.2.0
+
+  # SenseCAP Watcher Board
+  wvirgil123/sscma_client:
+    version: 1.0.2
+    rules:
+    - if: target in [esp32s3]
+
+  tny-robotics/sh1106-esp-idf: ^1.0.0
+  waveshare/esp_lcd_jd9365_10_1:
+    version: '*'
+    rules:
+    - if: target in [esp32p4]
+  waveshare/esp_lcd_st7703:
+    version: '*'
+    rules:
+    - if: target in [esp32p4]
+  espressif/esp32_p4_function_ev_board:
+    version: ^5.0.3
+    rules:
+    - if: target in [esp32p4]
+  espressif/esp_lcd_ili9881c:
+    version: ^1.0.1
+    rules:
+    - if: target in [esp32p4]
+  espressif/esp_lcd_ek79007:
+    version: ^1.0.3
+    rules:
+    - if: target in [esp32p4]
+  espressif/esp_hosted:
+    version: 2.0.17
+    rules:
+    - if: target in [esp32h2, esp32p4]
+  espressif/esp_wifi_remote:
+    version: '*'
+    rules:
+    - if: target in [esp32p4]
+  espfriends/servo_dog_ctrl:
+    version: ^0.1.8
+    rules:
+    - if: target in [esp32c3]
+
+  llgok/cpp_bus_driver:
+    version: 1.1.0
+    rules:
+    - if: target in [esp32p4]
+
+  ## Required IDF version
+  idf:
+    version: '>=5.4.0'
+  espressif/esp_lcd_touch_st7123: ^1.0.0

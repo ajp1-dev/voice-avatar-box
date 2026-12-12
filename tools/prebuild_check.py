@@ -1,0 +1,1393 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+prebuild_check.py —— 编译前的配置一致性自检（秒级，先于 idf.py build 跑）。
+
+为什么需要这个脚本
+------------------
+2026-10-19 的实测事故：**改了仓库里的配置，但编译出来的固件没变**。
+用户按 10-18 的要求把唤醒词改成了「你好，小暖」，`sdkconfig.defaults` 里
+确实改对了 —— 但真正参与编译的 `sdkconfig`（本地生成、**不入库**）里
+还是 10-17 的旧值「你好小智」，于是烧到设备上的固件喊「你好小暖」不应答。
+用户报上来的是「离线唤醒不能用」，与「模型没烧进去」症状**完全一样**。
+
+根因是 ESP-IDF 的标准行为，但**没有任何提示**：
+  * `sdkconfig` 一旦存在，kconfig 就以它为准；
+  * `sdkconfig.defaults` **只在首次生成时**参与；
+  * 而 kconfig 对「已存在的选项」默认不覆盖 ⇒ 改了 defaults 也白改。
+
+这类问题的特点是「不报错、不告警、改了仓库不生效」，属于最难查的一类。
+所以把它变成**编译前必过的门禁**：不查出来就不让编译。
+
+检查项
+------
+C1. ``sdkconfig`` 残留且与 ``sdkconfig.defaults`` 冲突（★ 本次事故的真凶）
+C2. 关键选项与「仓库里的期望值」不符（如显示风格/唤醒词/分区表）
+C3. 分区表文件存在（配置指向的文件别是空指针）
+C4. merge 注入完整（elder 组件 + 对话界面布局标记）
+
+用法：
+    python tools/prebuild_check.py           # 有问题退 1
+    python tools/prebuild_check.py --strict  # 警告也退 1（CI 用）
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+XIAOZHI = ROOT / "firmware" / "xiaozhi"
+SDKCONFIG = XIAOZHI / "sdkconfig"
+SDK_DEFAULTS = XIAOZHI / "sdkconfig.defaults"
+BUILD_H = XIAOZHI / "build" / "config" / "sdkconfig.h"
+
+#: overlay 段标记。⚠️ 必须与 tools/merge_to_xiaozhi.py 的 BEGIN/END **逐字一致**，
+#: 改那边要改这边 —— 不一致的后果是 overlay_keys() 返回空集，
+#: 于是 C1 什么都不检查、静默放行（比报错更糟）。
+BEGIN_MARK = "# >>> BEGIN elder-companion overlay"
+END_MARK = "# <<< END elder-companion overlay"
+
+results: list[tuple[str, bool, str, bool]] = []  # (名称, 通过, 详情, 是否致命)
+#: 本轮被 SKIP 掉的检查项名称。SKIP 内部记为 passed（好让 --strict 的
+#: 通过/失败判定不看它），但**汇总必须把它单列**——把 SKIP 混进「通过 N 条」
+#: 会让人以为每一项都真的查过了，而它们其实无判据可查。
+skipped: list[str] = []
+
+#: 「本项无判据可查」的标记。用了它的检查项打印 [SKIP]，
+#: 既不算通过也不算警告 —— 在 --strict 下也不拦。
+SKIP = object()
+
+
+def check(name: str, ok: bool | object, detail: str = "", fatal: bool = True) -> None:
+    """登记一条检查结果。
+
+    ``ok`` 传 `SKIP` 表示「本项此刻无判据可查」——例如 sdkconfig.h 还没生成。
+    这类项**不算失败也不算警告**：门禁必须只约束「已经存在的东西」，
+    否则 CI 干净环境（无 build/、无 sdkconfig）会永远红，且它红的原因与
+    真实缺陷无关 ⇒ 流水线从此不可信（这正是 2026-10-19 CI 失败的真因）。
+    """
+    if ok is SKIP:
+        results.append((name, True, detail, False))
+        skipped.append(name)
+        print(f"  [SKIP] {name}")
+        for ln in detail.splitlines():
+            if ln.strip() and not ln.strip().startswith("⚠️"):
+                print("         -> " + ln)
+        return
+    results.append((name, bool(ok), detail, fatal))
+    tag = "PASS" if ok else ("FAIL" if fatal else "WARN")
+    print(f"  [{tag}] {name}")
+    # ⚠️ detail 里常写「⚠️ xxx」这样的告警文案（同一份文案在 FAIL 时是解释、
+    #    在 PASS 时就是噪音）。PASS 时把以 ⚠️ 开头的行去掉，避免
+    #    「[PASS] … -> ⚠️ 这些配置的改动不会生效」这种自相矛盾的输出
+    #    —— 那种输出会让人怀疑整个脚本是不是坏了。
+    if detail:
+        # ⚠️ 只在 **PASS** 时滤掉以 ⚠️ 开头的行：那类文案在通过时是噪音，
+        #    但失败时它**正是唯一的解释**。原先无条件过滤，导致 C11/C12 这类
+        #    「[FAIL] 但一个字原因都不打」的输出 —— 一个不解释原因的失败门禁，
+        #    比没有门禁更折磨人（2026-10-27 踩到）。
+        lines = detail.splitlines()
+        if ok:
+            lines = [ln for ln in lines if not ln.strip().startswith("⚠️")]
+        if lines:
+            print("         -> " + "\n         ".join(lines))
+
+
+def read_kv(path: Path) -> dict[str, str]:
+    """读 kconfig 风格文件的 key=value（只看最后出现的，后定义覆盖先定义）。
+
+    同时支持两种形态：
+      * ``CONFIG_X=y``（sdkconfig / sdkconfig.defaults）
+      * ``#define CONFIG_X "v"``（build/config/sdkconfig.h，C 头文件）
+    ⚠️ 后者**必须能读**：C3b 要校验的目标芯片只存在于 .h 里，
+       拿 kconfig 解析器去读 .h 会一律返回空 ⇒ 永远判红（第一版就这毛病）。
+    """
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        # 形态二：C 头文件的 #define
+        m = re.match(r"#define\s+(CONFIG_\S+)\s+(.+)$", line)
+        if m:
+            out[m.group(1)] = m.group(2).strip().strip('"')
+            continue
+        if not line or line.startswith("#"):
+            # 「# CONFIG_X is not set」也算一种明确取值
+            m = re.match(r"#\s*(CONFIG_\S+)\s+is not set", line)
+            if m:
+                out[m.group(1)] = ""
+            continue
+        # 形态一：kconfig 的 key=value
+        m = re.match(r"(CONFIG_\S+?)[\s]*[=]", line)
+        if m:
+            key = m.group(1)
+            val = line.split("=", 1)[1].strip() if "=" in line else "y"
+            out[key] = val.strip('"')
+    return out
+
+
+def _strip_comments(s: str) -> str:
+    """把 C/C++ 注释换成等长空白（保留换行与偏移）。
+
+    为什么必须先剥注释：本仓的门禁大多是「某处不许出现 X」，而**解释为什么
+    不许出现的那段注释里就写着 X**（例如「已删除 anim_emoji_player」）。
+    不剥注释等于让防回归注释自己踩红 —— 这是本仓库反复踩过的坑。
+    字符串字面量要整体跳过，否则 `"//"` 会被当成行注释起点。
+    """
+    out: list[str] = []
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "/" and i + 1 < n and s[i + 1] == "*":
+            j = s.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(re.sub(r"[^\n]", " ", s[i:j]))
+            i = j
+        elif c == "/" and i + 1 < n and s[i + 1] == "/":
+            j = s.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        elif c in "\"'":
+            q, j = c, i + 1
+            while j < n:
+                if s[j] == "\\":
+                    j += 2
+                    continue
+                if s[j] == q:
+                    j += 1
+                    break
+                j += 1
+            out.append(s[i:j])
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def overlay_keys(defaults_path: Path) -> set[str]:
+    """取 sdkconfig.defaults 里**我们自己的 overlay 段**里的键。
+
+    段边界是 merge_to_xiaozhi.py 写下的 BEGIN/END 标记（同一份常量，
+    改动时两处必须同步——已在 docstring 里注明）。
+
+    为什么要单独取：
+      * 我们主动改的只有这一段，改它时「忘了删 sdkconfig」才是真事故；
+      * 其余行来自上游（板型默认值、Kconfig 默认），它们与 sdkconfig 不一致
+        是**正常**的，逐条比对只会产出永久性假红，把真信号淹掉。
+    """
+    if not defaults_path.is_file():
+        return set()
+    inside = False
+    keys: set[str] = set()
+    for raw in defaults_path.read_text(encoding="utf-8",
+                                       errors="replace").splitlines():
+        s = raw.strip()
+        if s.startswith(BEGIN_MARK):
+            inside = True
+            continue
+        if s.startswith(END_MARK):
+            inside = False
+            continue
+        if inside and s and not s.startswith("#") and "=" in s:
+            keys.add(s.split("=", 1)[0].strip())
+    return keys
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="编译前配置一致性自检")
+    ap.add_argument("--strict", action="store_true", help="警告也视为失败（CI 用）")
+    args = ap.parse_args()
+
+    print("=" * 68)
+    print("编译前配置自检（2026-10-19「改了配置但固件没变」事故而加）")
+    print("=" * 68)
+
+    defaults = read_kv(SDK_DEFAULTS)
+
+    # ------------------------------------------------------ C1 sdkconfig 残留
+    if SDKCONFIG.is_file():
+        actual = read_kv(SDKCONFIG)
+        # ⚠️ 只比**我们自己 overlay 的那一段**。上游按板型切了多个
+        #    sdkconfig.defaults.esp32s3 等文件，它们的默认值（如 WiFi 缓冲区
+        #    3/6）与我们的 sdkconfig.defaults（6/8）本来就不一样，**不是冲突**。
+        #    第一版没排除它们 ⇒ set-target 之后永远报 C1 失败，而真正该拦的
+        #    「改了我们自己的配置却没生效」反而被淹没在噪音里。
+        #    做法：以 overlay 段标记为界，只取那段里的键。
+        ours = overlay_keys(SDK_DEFAULTS)
+        conflicts = []
+        for k in ours:
+            v = defaults.get(k, "")
+            if k not in actual:
+                continue
+            av = actual[k]
+            norm = {"y": "y", "": "n", "n": "n"}.get(av, av)
+            want = {"y": "y", "": "n", "n": "n"}.get(v, v)
+            if norm != want and not (want == "y" and norm == "y"):
+                conflicts.append(f"{k}: defaults={v!r} 但 sdkconfig={av!r}")
+        check(
+            "C1 sdkconfig 与我们的 overlay 段无冲突",
+            not conflicts,
+            "⚠️ **这些配置的改动不会生效**（kconfig 以已存在的 sdkconfig 为准）："
+            + "；".join(conflicts[:6])
+            + ("…" if len(conflicts) > 6 else "")
+            + f"\n         处置：删掉 {SDKCONFIG.name} 后重新编译（它不入库，"
+              f"会自动按 defaults 重新生成）",
+        )
+    else:
+        check("C1 无 sdkconfig 残留（将按 defaults 生成）", True)
+
+    # ------------------------------------------------------ C2 关键选项
+    # 用哪份为准：sdkconfig 在则以它为准（编译真正读的是它），否则用 defaults
+    src = read_kv(SDKCONFIG) if SDKCONFIG.is_file() else defaults
+    where = "sdkconfig" if SDKCONFIG.is_file() else "sdkconfig.defaults"
+
+    check(
+        "C2a 显示风格是标准 LVGL（不是 emote）",
+        src.get("CONFIG_USE_DEFAULT_MESSAGE_STYLE", "n") == "y",
+        f"{where} 里 CONFIG_USE_DEFAULT_MESSAGE_STYLE="
+        f"{src.get('CONFIG_USE_DEFAULT_MESSAGE_STYLE', '(未设置)')!r}。"
+        f"emote 那条路真机黑屏已实证（gfx_label: font context is NULL），"
+        f"详见 sdkconfig.defaults 的注释段",
+    )
+
+    # 2026-10-20 回归上游小智：唤醒词 = WakeNet「你好小智」（wn9_nihaoxiaozhi_tts）。
+    # 自定义 MultiNet 唤醒词（CONFIG_CUSTOM_WAKE_WORD / 「你好小安」）已整体删除。
+    # WakeNet 的唤醒词训练在模型里，选错模型 = 设备应答别的名字，而真机上
+    # 只表现为「喊它没反应 / 应答陌生称呼」，必须在这里钉死具体符号。
+    # 判据必须扫 **defaults 全家族**（含 sdkconfig.defaults.esp32s3），
+    # 不能只看 sdkconfig.defaults：wn9_nihaoxiaozhi_tts 是**上游自带**的，
+    # 写在 sdkconfig.defaults.esp32s3 里；set-target 时两个 defaults 叠加读取。
+    # 只看 sdkconfig.defaults 会永远假红（2026-10-20 实证）。
+    wn_in_defaults: list[str] = []
+    for dpath in sorted(XIAOZHI.glob("sdkconfig.defaults*")):
+        for lineno, raw in enumerate(
+            dpath.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+        ):
+            s = raw.strip()
+            if s.startswith("#"):
+                continue
+            if re.match(r"CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y\s*$", s):
+                wn_in_defaults.append(f"{dpath.name}:{lineno}")
+    wn_ok = (
+        src.get("CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS", "n") == "y"
+        or bool(wn_in_defaults)
+    )
+    check(
+        "C2b2 WakeNet 唤醒模型是「你好小智」（wn9_nihaoxiaozhi_tts）",
+        wn_ok,
+        (f"defaults 家族里已开：{wn_in_defaults}"
+         if wn_in_defaults else
+         f"{where} 里 CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS="
+         f"{src.get('CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS', '(未设置)')!r}，"
+         f"且 defaults 家族也没开 ⇒ 唤醒失效（上游默认开启，缺失多半是误删）"),
+    )
+
+    # 反向守卫：别的 wn9 模型被同时打开会抢唤醒词（AfeWakeWord 只认最后
+    # 匹配到的 wn 模型）——「改了没生效」的另一种形态。
+    other_wn = [
+        k for k in src
+        if k.startswith("CONFIG_SR_WN_WN9") and k != "CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS"
+        and src[k] == "y"
+    ]
+    check(
+        "C2b3 没有别的 wn9 唤醒模型同时启用",
+        not other_wn,
+        f"{where} 里同时启用了 {other_wn} ⇒ 唤醒词可能被别的模型顶掉"
+        if other_wn else "只有 wn9_nihaoxiaozhi_tts 一个 wn9 模型",
+    )
+
+    # 反向守卫之二：**defaults 全家族**（sdkconfig.defaults / .esp32s3 / .esp32p4 …）
+    #
+    # 为什么不并进 C2b3：判据对象不同。C2b3 查的是 sdkconfig ——「此刻编译真正
+    # 读的那份」；这条查的是 defaults 家族 ——「下次重新生成时会不会又退回去」。
+    #
+    # 为什么必须扫**全部变体**，而不是只看 sdkconfig.defaults：
+    #   IDF 在 `idf.py set-target <target>` 时会把 sdkconfig.defaults 与
+    #   sdkconfig.defaults.<target> **叠加**读取（后者覆盖前者）。若两者设的是
+    #   **不同的符号**（小智 vs 小安）⇒ 不会互相覆盖，只会「两个都 y」，
+    #   两个模型双双打进 srmodels.bin，用哪个取决于加载顺序。
+    #   2026-10-20 CI 实证：上游自带的 sdkconfig.defaults.esp32s3 里就留着
+    #   CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y。当时 C2b3 在 CI 上红、本地（把
+    #   sdkconfig 删了）却绿 —— 正是「按环境分叉的假绿」，故把判据前移到
+    #   defaults 家族，让本地和 CI 走**同一条路径**。
+    wn_bad: list[str] = []
+    dflt_files = sorted(XIAOZHI.glob("sdkconfig.defaults*"))
+    for dpath in dflt_files:
+        for lineno, raw in enumerate(
+            dpath.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+        ):
+            s = raw.strip()
+            if s.startswith("#"):
+                continue
+            m = re.match(r"(CONFIG_SR_WN_WN9\w*)=y\s*$", s)
+            if m and m.group(1) != "CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS":
+                wn_bad.append(f"{dpath.name}:{lineno} {m.group(1)}")
+    check(
+        "C2b4 defaults 全家族里没有别的 wn9 唤醒模型",
+        not wn_bad,
+        f"这些位置还开着别的 wn9 唤醒模型：{wn_bad}。"
+        f"⚠️ set-target 会把 sdkconfig.defaults 与 sdkconfig.defaults.<target> "
+        f"叠加读取，两者设的是不同符号 ⇒ 不会互相覆盖，只会两个都 y。"
+        f"处置：把该行删掉（唤醒模型唯一真源 = 上游 sdkconfig.defaults.esp32s3 的 "
+        f"CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=y）"
+        if wn_bad else
+        f"扫了 {len(dflt_files)} 个 defaults 变体"
+        f"（{', '.join(p.name for p in dflt_files)}），"
+        f"只有 wn9_nihaoxiaozhi_tts 一个 wn9 模型",
+    )
+
+    # 自研双引擎/自定义唤醒词已删除（2026-10-20 回归上游）。若有人把
+    # MultiNet 自定义唤醒词或 dual_wake_word 又加回来，必须在这里吵出来：
+    # 否则「回归上游」会静默变回自研路径，且没有任何报错。
+    custom_wake = src.get("CONFIG_USE_CUSTOM_WAKE_WORD", "n") == "y"
+    check(
+        "C2b5 未启用自定义 MultiNet 唤醒词（回归上游）",
+        not custom_wake,
+        f"{where} 里 CONFIG_USE_CUSTOM_WAKE_WORD=y ⇒ 又切回自研 MultiNet 唤醒，"
+        f"与「回归上游小智」的方向相反。处置：删掉该行并重跑 merge。",
+    )
+
+    part = src.get("CONFIG_PARTITION_TABLE_CUSTOM_FILENAME", "").strip('"')
+    if not part:
+        # 没有分区表配置 ⇒ 用的是默认分区表，此时「默认表是否含 assets 分区」
+        # 无从判断。与 C3b 同理：无判据 ≠ 不通过。
+        check("C3 分区表文件存在（含 assets 分区）", SKIP,
+              "未显式配置 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME ⇒ 用的是 Kconfig "
+              "默认分区表，无具体文件可校验。assets 分区缺失则模型与形象都烧不进去，"
+              "真出现时症状是「离线唤醒与表情全失效」。")
+    else:
+        check(
+            "C3 分区表文件存在（含 assets 分区）",
+            (XIAOZHI / part).is_file(),
+            f"CONFIG_PARTITION_TABLE_CUSTOM_FILENAME={part!r}；"
+            f"assets 分区缺失则模型与形象都烧不进去",
+        )
+
+    # ------------------------------------------------------ C3b 目标芯片
+    # 真实事故（2026-10-19）：删掉 build/ 与 sdkconfig 后直接 `idf.py build`，
+    # 此时 IDF 没有目标芯片的概念，**默认按 esp32 构建**。日志里那句
+    # `-- Building ESP-IDF components for target esp32` 就是它。
+    # 后果不是报错，而是连锁误判：
+    #   * esp_video 的 rule 是 `if: target not in [esp32]` ⇒ 在 esp32 下
+    #     它是「可选依赖」被跳过 ⇒ esp_cam_sensor 被判定无用 ⇒ 组件管理器
+    #     尝试删除 179 个文件 ⇒ 在本机触发安全删除守卫，编译直接失败；
+    #   * 即便侥幸编过，出来的也是**给 esp32 的固件**，烧到 S3 上不工作。
+    # ⇒ 删 build 后的正确顺序是 set-target → build，脚本头部已写明，这里守着。
+    if BUILD_H.is_file():
+        target = read_kv(BUILD_H).get("CONFIG_IDF_TARGET", "")
+        check(
+            "C3b 目标芯片是 esp32s3（删 build 后必须先 set-target）",
+            target == "esp32s3",
+            f"build/config/sdkconfig.h 里 CONFIG_IDF_TARGET={target!r}，"
+            f"期望 'esp32s3'。为空说明还没 set-target —— 直接 build 会按 "
+            f"esp32 编译（esp_video 等依赖的 rule 会把摄像头组件判成无用）。"
+            f"处置：python tools/idfwin.py set-target esp32s3",
+            fatal=True,
+        )
+    else:
+        # ⚠️⚠️ 这里**不能**报 WARN、更不能让它在 --strict 下红。
+        #
+        # 本工作流里自检步骤刻意排在 `set-target` **之前**，而 sdkconfig.h
+        # 正是 set-target 生成的 ⇒ CI 干净环境下它必然不存在 ⇒ 报 WARN
+        # 就等于把「流水线配置正确」判成「有问题」。
+        # 2026-10-19 CI 就是这样红的：编译根本没开始，自检先拦下了。
+        # 流水线的可信度一旦被这种假红破坏，人就会开始习惯性忽略红色，
+        # 下次真的编不过时也不会看了。
+        #
+        # 正确的做法是让 set-target **之后再自检一次**（workflow 里已加），
+        # 那时 sdkconfig.h 存在、C3b 才有判据可查，也才真的拦得住
+        # 「按 esp32 编出固件」这个真事故。
+        check(
+            "C3b 目标芯片配置存在", SKIP,
+            f"尚未 set-target，{BUILD_H.name} 还不存在 ⇒ 本项无判据可查。"
+            f"（set-target 之后的第二次自检会真正校验它。编译顺序必须是"
+            f"set-target esp32s3 → build，直接 build 会按 esp32 编）",
+        )
+
+    # ------------------------------------------------------ C5 固件自检期望值
+    # config_report.c 里有一处**硬编码的期望唤醒词**（WakeNet 模型对应的汉字），
+    # 设备开机时比对，不符就 ESP_LOGE。
+    # 2026-10-20 回归上游小智后：期望值 = 「你好小智」，与 wn9_nihaoxiaozhi_tts 对应。
+    # ⇒ 编译期把 C 侧期望值与「模型符号」对齐校验，防止改了模型却忘了改 C 侧，
+    # 真机每次开机都误报 ERROR。误报比不报更糟——老人现场日志只有这一段。
+    cfg_report = ROOT / "firmware" / "components" / "elder" / "src" / "config_report.c"
+    try:
+        csrc = cfg_report.read_text(encoding="utf-8")
+        m = re.search(r'#define\s+EXPECTED_WAKENET_WORD\s+"([^"]*)"', csrc)
+        expected_word = m.group(1) if m else None
+        norm = lambda s: s.replace("，", "").replace(",", "").replace(" ", "")
+        check(
+            "C5 固件开机自检的期望唤醒词是「你好小智」",
+            expected_word is not None and norm(expected_word) == "你好小智",
+            f"config_report.c 里 EXPECTED_WAKENET_WORD={expected_word!r}，"
+            f"期望 '你好小智'（对应 wn9_nihaoxiaozhi_tts）。"
+            f"不一致时设备每次开机都会 ESP_LOGE 误报。",
+            fatal=expected_word is not None,
+        )
+        # 反向守卫：C 侧不得再残留自研旧唤醒词期望值（wn9_nihaoxiaoan / 你好小安）。
+        # 判据只查**期望值宏定义**，不查注释里的历史说明文字 —— 后者提到旧词是
+        # 为了记录「为什么删掉它」，不是残留。若将来 EXPECTED_WAKENET_WORD 又被
+        # 改回旧词，这里必须红。
+        stale_expected = (
+            expected_word is not None
+            and expected_word.replace("，", "").replace(" ", "") == "你好小安"
+        )
+        # 反向守卫之二：宏定义行里不得出现旧模型符号（NIHAOXIAOAN）。
+        # 只查**宏定义那一行**，不查整文件 —— 注释里保留旧符号是历史说明，不是残留。
+        define_line = next(
+            (ln for ln in csrc.splitlines()
+             if ln.lstrip().startswith("#define EXPECTED_WAKENET_WORD")),
+            "",
+        )
+        stale_define = "NIHAOXIAOAN" in define_line
+        check(
+            "C5b config_report.c 期望值未回退到自研旧唤醒词",
+            not stale_expected and not stale_define,
+            (f"宏定义行={define_line.strip()!r}，EXPECTED_WAKENET_WORD={expected_word!r} "
+             f"—— 回归上游后期望值应为「你好小智」")
+            if (stale_expected or stale_define) else "期望值仍是上游「你好小智」",
+        )
+    except Exception as exc:  # noqa: BLE001
+        # 同 C3b：读不到判据本身 ≠ 判据不通过。报 WARN 会在 --strict 下拦 CI。
+        check("C5 固件开机自检期望值校验", SKIP,
+              f"无法读取 {cfg_report}: {exc}")
+
+    # ------------------------------------------------------ C4 merge 注入
+    try:
+        rc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "merge_to_xiaozhi.py"), "--check"],
+            capture_output=True, text=True, timeout=120, cwd=str(ROOT),
+        ).returncode
+        check("C4 merge 注入完整（elder 组件 + 对话界面布局）", rc == 0,
+              "" if rc == 0 else "merge_to_xiaozhi.py --check 失败，先跑 merge")
+    except Exception as exc:  # noqa: BLE001
+        check("C4 merge 注入完整", False, f"无法执行 merge --check: {exc}")
+
+    # ------------------------------------------------------ C6 emote 引擎已删除
+    # 2026-10-20 用户要求「emote 现在能调用吗？不能调用就删除」。
+    # 本产品固定走 LVGL 界面（SpiLcdDisplay），CONFIG_USE_EMOTE_MESSAGE_STYLE 恒 n
+    # ⇒ emote 引擎永远不会被调用，已连同源文件与三个依赖一起删掉。
+    #
+    # 为什么需要一条守卫：这三个依赖是上游模板带的，`idf.py` 只会下载、不会报错；
+    # 一旦有人「顺手补回依赖」，固件里就会重新出现一个没人调用的表情引擎
+    # （它没有整体 #if 保护，654 行全部生成目标码）。**失败方向必须是红**，
+    # 否则下次体积又悄悄涨回去且没人知道来源。
+    comp_yml = ROOT / "firmware" / "xiaozhi" / "main" / "idf_component.yml"
+    emote_src = ROOT / "firmware" / "xiaozhi" / "main" / "display" / "emote_display.cc"
+    if comp_yml.exists():
+        ytext = comp_yml.read_text(encoding="utf-8")
+        # 只看**生效的配置行**：注释里必然还会提到这三个名字（说明为什么删的），
+        # 那是文档不是依赖。判据必须是「这行会不会真被组件管理器读成依赖」。
+        effective = "\n".join(
+            line.split("#", 1)[0] for line in ytext.splitlines()
+        )
+        leftovers = [k for k in ("esp_emote_gfx", "image_player", "otto-emoji-gif")
+                     if k in effective]
+        check(
+            "C6 emote 引擎依赖没有回到 idf_component.yml",
+            not leftovers,
+            f"依赖清单里又出现 {leftovers} —— 产品走 LVGL，这些永远不会被调用"
+            if leftovers else "emote 三件套依赖均已移除（注释里的说明不算依赖）",
+        )
+        check(
+            "C6b emote 源文件已删除（不是仅移出编译）",
+            not emote_src.exists(),
+            f"{emote_src} 仍然存在；若确实要恢复 emote，必须同时改显示层依赖"
+            f"并打开 CONFIG_USE_EMOTE_MESSAGE_STYLE，不能只把文件放回来"
+            if emote_src.exists() else "emote_display.cc/.h 已从仓库删除",
+            fatal=emote_src.exists(),
+        )
+    else:
+        check("C6 emote 依赖清理", SKIP, f"找不到 {comp_yml}")
+
+    # ------------------------------------------------------ C7 网络栈已拆分
+    # 2026-10-20 用户要求「4G 模组用不到就删除」。
+    # 78/esp-ml307 是「ESP 原生网络栈 + Cat.1 4G 模组」的合体包，19 个源文件
+    # 一起编译；main 是 WHOLE_ARCHIVE 链接 ⇒ 4G 那 12 个文件会整个进固件。
+    # WiFi 侧的 7 个源文件已搬进 main/net（逐字未改），组件依赖整个删掉。
+    #
+    # C7c 是这里最要命的一条：esp_ssl.cc 里挂着证书 bundle。
+    # 搬文件时漏掉那一行，HTTPS 会以「No server verification option set」
+    # 在建连阶段就死，症状是「设备一直离线」，而日志只说连不上 —— 排查成本极高。
+    net_dir = ROOT / "firmware" / "xiaozhi" / "main" / "net"
+    ssl_src = net_dir / "esp" / "esp_ssl.cc"
+    if comp_yml.exists():
+        effective2 = "\n".join(line.split("#", 1)[0]
+                              for line in comp_yml.read_text(encoding="utf-8").splitlines())
+        check(
+            "C7 4G 模组依赖（78/esp-ml307）已从依赖清单移除",
+            "esp-ml307" not in effective2,
+            "idf_component.yml 里仍有 esp-ml307 —— 它会带回 12 个 4G 源文件，"
+            "而 main 是 WHOLE_ARCHIVE 链接，这些代码会整个进固件"
+            if "esp-ml307" in effective2 else "WiFi 网络栈已内聚到 main/net，4G 依赖已删",
+        )
+    check(
+        "C7b 网络栈源文件在 main/net 下齐备",
+        (net_dir / "esp_network.h").exists() and (net_dir / "esp" / "esp_network.cc").exists()
+        and (net_dir / "http_client.cc").exists() and (net_dir / "web_socket.cc").exists()
+        and (net_dir / "network_interface.h").exists(),
+        f"{net_dir} 缺文件；缺哪个都会在链接期报 undefined reference",
+        fatal=True,
+    )
+    if ssl_src.exists():
+        ssl_text = ssl_src.read_text(encoding="utf-8", errors="ignore")
+        check(
+            "C7c HTTPS 证书 bundle 仍在 esp_ssl.cc 里",
+            "esp_crt_bundle_attach" in ssl_text,
+            "esp_ssl.cc 里找不到 esp_crt_bundle_attach —— HTTPS 会在建连阶段"
+            "以 No server verification option set 失败，表现为「设备一直离线」"
+            if "esp_crt_bundle_attach" not in ssl_text else "证书 bundle 挂载点还在",
+            fatal=True,
+        )
+
+    # ------------------------------------------------------ 双引擎/离线命令词已移除
+    # 2026-10-20 回归上游小智：dual_wake_word.cc 与 elder_cmd/elder_mn 全部删除。
+    # 这里守「删干净」：若有人把 dual_wake_word.cc 又加回来，必须吵出来，
+    # 否则回归会静默变回自研双引擎路径。
+    dual_src = ROOT / "firmware" / "xiaozhi" / "main" / "audio" / "wake_words" / "dual_wake_word.cc"
+    elder_cmd_h = ROOT / "firmware" / "components" / "elder" / "include" / "elder_cmd.h"
+    check(
+        "C9 自研双引擎与离线命令词已删除",
+        not dual_src.exists() and not elder_cmd_h.exists(),
+        f"仍存在：{[str(p) for p in (dual_src, elder_cmd_h) if p.exists()]} ⇒ "
+        f"与回归上游方向相反，处置：删除这些文件并重跑 merge"
+        if (dual_src.exists() or elder_cmd_h.exists())
+        else "dual_wake_word.cc 与 elder_cmd.h 均不存在（回归上游已落实）",
+    )
+
+    # ---------------------------------------------- 待机熊猫必须保持已删除
+    # 2026-11-03 用户要求：「待机熊猫和跑马灯放在同一个 commit 里删，跑马灯顶上
+    # 这个位置。」熊猫 = 编译进 app .rodata 的 Noto 帧序列（anim_frames.bin
+    # 269,568 字节 + anim_emoji_player.cc + anim_emoji_index.h），待机指示改由
+    # lcd_display.cc 的待机跑马灯承担（复用 assets 里的 cbin 表情）。
+    #
+    # 本项原来是**正向**判据（C8/C8b/C8c：bin 大小与索引头一致、偏移首尾相接、
+    # 时长表条数等于帧数）。文件删掉之后那些判据无判据可查，会静默消失 ——
+    # 而「静默消失的门禁」等于没有门禁，还会把总条数悄悄改小。所以整块翻成
+    # **反向**判据：断言熊猫不许被加回来。三条分别守三个独立的回头路：
+    #   C8  文件位：数据/索引头文件本身不许重新入库（占 app 分区）
+    #   C8b 代码位：不许有代码引用 AnimEmojiPlayer / anim_frames / PlayDefault
+    #   C8c 构建位：CMakeLists 不许再 target_add_binary_data 那个 bin、不许再编
+    #       anim_emoji_player.cc（否则源码回来了也照样编进固件）
+    #
+    # ⚠️ 判据必须**先剥注释**再匹配。理由本仓踩过：防回归的注释里天生就要写
+    #    「已删除 anim_emoji_player」，整文件子串匹配会让注释自己踩红。
+    # ⚠️ 只扫 firmware/ 下的源码：tools/prebuild_check.py 自己就带着这些字面量
+    #    （就是下面这几个字符串），扫进去必然假红。
+    _panda_dir = ROOT / "firmware" / "xiaozhi" / "main" / "display" / "lvgl_display"
+    _panda_files = [
+        _panda_dir / "anim" / "anim_frames.bin",
+        _panda_dir / "anim" / "anim_emoji_index.h",
+        _panda_dir / "anim_emoji_player.h",
+        _panda_dir / "anim_emoji_player.cc",
+    ]
+    _panda_present = [p.relative_to(ROOT).as_posix() for p in _panda_files if p.exists()]
+    check(
+        "C8 待机熊猫帧数据/播放器文件已删除（不许加回来）",
+        not _panda_present,
+        ("仍存在：" + "、".join(_panda_present) +
+         " ⇒ 待机指示已改由 lcd_display.cc 的待机跑马灯承担，这些文件只剩"
+         "「占 app 分区」和「两套待机图案打架」两个后果。处置：git rm 掉，"
+         "不要只从编译里移出") if _panda_present
+        else "anim_frames.bin / anim_emoji_index.h / anim_emoji_player.{h,cc} 均不存在"
+             "（app 分区省下 269,568 字节）",
+        fatal=True,
+    )
+
+    # 代码位：剥注释后扫 firmware/ 下的 C/C++ 源码
+    _panda_tokens = ("AnimEmojiPlayer", "anim_frames", "anim_emoji_index",
+                     "PlayDefault")
+    _panda_hits: list[str] = []
+    _fw_root = ROOT / "firmware"
+    if _fw_root.is_dir():
+        for _p in _fw_root.rglob("*"):
+            if not _p.is_file() or _p.suffix not in (".c", ".cc", ".cpp", ".h", ".hpp"):
+                continue
+            # 构建产物里会有 IDF 生成的 *.bin.S / 拷贝，不是源码，跳过
+            if "build" in _p.parts or "managed_components" in _p.parts:
+                continue
+            _code = _strip_comments(_p.read_text(encoding="utf-8", errors="replace"))
+            for _tok in _panda_tokens:
+                if _tok in _code:
+                    _panda_hits.append(f"{_p.relative_to(ROOT).as_posix()} → {_tok}")
+                    break
+    check(
+        "C8b 代码里不再引用熊猫动画（AnimEmojiPlayer/anim_frames/PlayDefault）",
+        not _panda_hits,
+        ("仍有代码引用：" + "；".join(_panda_hits[:6]) +
+         "。符号 _binary_anim_frames_bin_start 已随 target_add_binary_data 一起"
+         "消失，这些引用会链接期报 undefined reference；若只是残留调用，"
+         "运行期则是「待机图案被两套逻辑抢」。处置：删掉引用，改用 "
+         "LcdDisplay::StartIdleMarquee()") if _panda_hits
+        else "firmware/ 下（剥注释后）无任何 AnimEmojiPlayer / anim_frames / "
+             "anim_emoji_index / PlayDefault 引用",
+        fatal=True,
+    )
+
+    # 构建位：CMakeLists 不许再把 bin 嵌进来、也不许再编播放器
+    _panda_cmake = ROOT / "firmware" / "xiaozhi" / "main" / "CMakeLists.txt"
+    _panda_cmake_bad: list[str] = []
+    if _panda_cmake.is_file():
+        # CMake 的注释是 `#`（不是 C 的 // 和 /* */），所以这里单独按行剥：
+        # 上面那段「曾经有一条 target_add_binary_data(... anim_frames.bin)」
+        # 的历史注释不能自己踩红。与 C7 读 idf_component.yml 的做法一致。
+        _cmake_code = "\n".join(
+            line.split("#", 1)[0]
+            for line in _panda_cmake.read_text(encoding="utf-8",
+                                               errors="replace").splitlines())
+        if "target_add_binary_data" in _cmake_code and "anim_frames" in _cmake_code:
+            _panda_cmake_bad.append(
+                "仍 target_add_binary_data(... anim_frames.bin ...) —— 会把 "
+                "269,568 字节重新压进 app 分区")
+        if "anim_emoji_player.cc" in _cmake_code:
+            _panda_cmake_bad.append("仍把 anim_emoji_player.cc 列入 SOURCES")
+    else:
+        _panda_cmake_bad.append("main/CMakeLists.txt 不存在")
+    check(
+        "C8c 构建脚本不再嵌入/编译熊猫动画",
+        not _panda_cmake_bad,
+        ("⚠️ " + "；".join(_panda_cmake_bad) +
+         "。处置：删掉那条 target_add_binary_data 与 SOURCES 里的 "
+         "anim_emoji_player.cc") if _panda_cmake_bad
+        else "CMakeLists 已无 anim_frames 嵌入、也无 anim_emoji_player.cc 源文件",
+        fatal=True,
+    )
+
+    # --------------------------------- C10 elder 段是否被"手改生成文件"骗过
+    # 2026-10-23 真事故（DS1302 接入时暴露，代价是一次假绿 CI）：
+    # `firmware/xiaozhi/sdkconfig.defaults` 是**生成文件** —— 它的 elder 段
+    # 每次都由 merge_to_xiaozhi.py 用 SDKCONFIG_OVERLAY 常量整块**覆盖重写**
+    # （append_overlay() 先 strip_overlay() 再拼模板）。
+    # 手改那个文件在本机看着生效（sdkconfig 早就生成过、C1 也不比），
+    # 一到 CI 就被覆盖回模板里的旧值 ⇒ 固件里 CONFIG_ELDER_RTC_ENABLE=n，
+    # `#if CONFIG_ELDER_RTC_ENABLE && defined(...DS1302)` 整块被预处理跳过，
+    # 而**构建一路绿灯**（剩下的空 TU 也能链过，四个符号由 rtc.c 的桩提供）。
+    # 判据：模板拼出来的整段必须与 defaults 里的 BEGIN..END 段逐字节相同。
+    try:
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        import merge_to_xiaozhi as _m2x  # noqa: E402  （只在 __main__ 里跑 main）
+
+        _text = SDK_DEFAULTS.read_text(encoding="utf-8", errors="replace")
+        _i = _text.find(_m2x.BEGIN)
+        _j = _text.find(_m2x.END)
+        _cur = _text[_i:_j + len(_m2x.END)] if (_i >= 0 and _j > _i) else ""
+        _same = _cur.strip("\n") == _m2x.SDKCONFIG_OVERLAY.strip("\n")
+        check(
+            "C10 sdkconfig.defaults 的 elder 段与 merge 模板一致",
+            _same,
+            "一致：生成文件没被手改，模板也没漂移"
+            if _same else
+            "**不一致**！`firmware/xiaozhi/sdkconfig.defaults` 的 elder 段由 "
+            "tools/merge_to_xiaozhi.py 的 SDKCONFIG_OVERLAY **整块重写**，"
+            "手改那个文件等于没改：CI 上会被覆盖回模板值，对应功能静默编空"
+            "（构建还照样绿）。\n"
+            "         处置：改 tools/merge_to_xiaozhi.py 的 SDKCONFIG_OVERLAY，"
+            "再跑 python tools/merge_to_xiaozhi.py 重新生成",
+            fatal=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        check("C10 sdkconfig.defaults 的 elder 段与 merge 模板一致", False,
+              f"无法比对（导入 merge_to_xiaozhi 失败：{exc}）", fatal=True)
+
+    # --------------------------------- C11 时钟/彩灯引脚不得碰音频 I2C 总线
+    # 用户的硬约束是「声音现在正常，千万不要再修的破音、卡顿」。
+    # DS1302 是三线 bit-bang，若 CLK/DAT 落在 GPIO1/GPIO2（板载音频 codec
+    # ES8311/ES7210 与触摸 FT5x06 共用的 I2C 总线，SDA=1/SCL=2）就会与触摸
+    # 轮询持续抢总线 ⇒ codec 寄存器被写坏，听感就是破音/卡顿/断续。
+    # rtc_ds1302.c 的 pins_guard() 运行时也会拒，但那时固件已经烧进设备了；
+    # 这里在**编译前**就拦，本机与 CI 都跑。
+    if src.get("CONFIG_ELDER_RTC_ENABLE", "n") != "y":
+        check("C11 时钟/彩灯引脚不与音频 I2C 总线冲突", SKIP,
+              "CONFIG_ELDER_RTC_ENABLE=n，未接外部时钟，本项无判据可查")
+    else:
+        _drv = ("DS1302" if src.get("CONFIG_ELDER_RTC_DRIVER_DS1302", "") == "y"
+                else "DS3231" if src.get("CONFIG_ELDER_RTC_DRIVER_DS3231", "") == "y"
+                else "(未选)")
+        _allow = src.get("CONFIG_ELDER_RTC_ALLOW_SHARED_I2C_BUS", "n") == "y"
+        _bad: list[str] = []
+        if _drv == "DS1302":
+            _pins = {k: src.get(f"CONFIG_ELDER_RTC_{k}", "(未设置)")
+                     for k in ("CLK_GPIO", "DAT_GPIO", "RST_GPIO")}
+            if not _allow:
+                for _k, _v in _pins.items():
+                    if _v in ("1", "2"):
+                        _bad.append(f"{_k}={_v} 落在音频/触摸 I2C 总线"
+                                    f"（SDA=GPIO1, SCL=GPIO2）")
+            _key = src.get("CONFIG_ELDER_KEY_GPIO", "")
+            if _key and _pins.get("RST_GPIO") == _key:
+                _bad.append(f"RST_GPIO 与 ELDER_KEY_GPIO 同为 GPIO{_key}"
+                            f"（CE 输出会把服药确认键一直拉高）")
+            _detail = (f"芯片 {_drv}，CLK={_pins['CLK_GPIO']} "
+                       f"DAT={_pins['DAT_GPIO']} RST={_pins['RST_GPIO']}"
+                       + ("（已显式允许共用 I2C 总线）" if _allow else ""))
+        else:
+            _detail = f"芯片 {_drv}（走 I2C，不占用额外 bit-bang 引脚）"
+        _rgb = src.get("CONFIG_ELDER_ENABLE_RGB", "n") == "y"
+        _rgbp = src.get("CONFIG_ELDER_RGB_GPIO", "(未设置)")
+        if _rgb and _rgbp in ("1", "2"):
+            _bad.append(f"RGB_GPIO={_rgbp} 落在音频/触摸 I2C 总线")
+        if _rgb:
+            _detail += f"；WS2812 已启用，DIN=GPIO{_rgbp}"
+        check(
+            "C11 时钟/彩灯引脚不与音频 I2C 总线冲突",
+            not _bad,
+            ("⚠️ " + "；".join(_bad) + "。GPIO1/GPIO2 是板载音频 codec"
+             "(ES8311/ES7210) 与触摸屏(FT5x06) 共用的 I2C 总线，软件 bit-bang "
+             "会与触摸轮询抢总线，听感就是破音/卡顿。请改线到 GPIO4/5/6。")
+            if _bad else _detail,
+            fatal=True,
+        )
+
+    # ------------------- C12 DS1302 突发字节顺序（地址序，不是中文语序）
+    # 2026-10-26 复核 rtc_ds1302.c 时发现真错位：写侧写成
+    #   b[3]=星期 / b[4]=日 / b[5]=月
+    # 而 DS1302 的突发顺序是**地址序** 0x86 日(几号) → 0x88 月 → 0x8A 星期。
+    # 这个错**回读自检发现不了**：读写用同一套错索引，彼此自洽、BCD 合法、
+    # 范围也合法；只有芯片自己的日历进位会坏（午夜递增的是星期寄存器，
+    # 几号永远不动 ⇒ 掉电几天后开机，日期差好几天）。
+    # 参考实现：esp-idf-lib components/ds1302/ds1302.c 的
+    # ds1302_set_time / ds1302_get_time。
+    # 为什么放在这里：固件没有 C 单元测试框架，prebuild_check 是**本机与 CI
+    # 共有的唯一编译前钩子**，静态扫源码是成本最低的回归护栏。
+    _ds = ROOT / "firmware" / "components" / "elder" / "src" / "rtc_ds1302.c"
+    if not _ds.is_file():
+        check("C12 DS1302 突发字节顺序符合数据手册", SKIP,
+              "rtc_ds1302.c 不存在，本项无判据可查")
+    else:
+        _src = _ds.read_text(encoding="utf-8", errors="replace")
+        _bad: list[str] = []
+        for _i, _field in ((3, "tm_mday"), (4, "tm_mon"),
+                           (5, "tm_wday"), (6, "tm_year")):
+            if not re.search(rf"^\s*b\[{_i}\]\s*=\s*[^;]*{_field}", _src, re.M):
+                _bad.append(f"写侧 b[{_i}] 没有赋 {_field}")
+        if not re.search(r"mday\s*=\s*bcd2bin\(b\[3\]", _src):
+            _bad.append("读侧没有从 b[3] 取 mday")
+        if not re.search(r"mon\s*=\s*bcd2bin\(b\[4\]", _src):
+            _bad.append("读侧没有从 b[4] 取 mon")
+        check(
+            "C12 DS1302 突发字节顺序符合数据手册",
+            not _bad,
+            ("⚠️ " + "；".join(_bad) + "。突发顺序是地址序："
+             "秒(0x80)/分(0x82)/时(0x84)/日-几号(0x86)/月(0x88)/星期(0x8A)/"
+             "年(0x8C)/控制(0x8E)，日-几号在月**之前**、星期在年之前。"
+             "写成「秒分时日 月 星期 年」会把日/月/星期整体错位，"
+             "且回读自检查不出来。参考 esp-idf-lib ds1302.c。")
+            if _bad else
+            "写侧 b[3..6] = 日/月/星期/年，读侧从 b[3]/b[4] 取日/月 —— 与地址序一致",
+            fatal=True,
+        )
+
+    # --------- C13 提醒表定长数组只许待在 typedef struct 里，不许压任务栈
+    # 2026-10-27 真机事故：elder_reminder_replace_all() 与 do_sync() 里有
+    # 7 份 ELDER_REMINDER_MAX 大小的局部数组，合计约 4.2KB，而 elder_sync
+    # 任务栈只有 6KB。后端下发 6 条提醒时正好压穿：
+    #     I elder.reminder: 提醒表已合并：后端 6 条 + 本地 0 条 = 6 条
+    #     ***ERROR*** A stack overflow in task elder_sync has been detected.
+    # 后果是**每轮同步（5 分钟）都重启**，设备永远停在开机阶段、提醒全失效。
+    # 之所以要在编译前拦：这种溢出与"表里几条数据"强相关 —— 3 条时完全正常，
+    # 6 条时崩，编译、链接、单测、甚至短时间试机都发现不了。
+    # 修法是把快照区搬到堆（rmd_merge_scratch_t / sync_rmd_buf_t），
+    # 本项保证没人再把它们改回栈上数组。
+    # 局限：只认单行声明；写成多行会漏 —— 但漏了也不比现在更差。
+    _c13_files = [
+        ROOT / "firmware" / "components" / "elder" / "src" / "reminder.c",
+        ROOT / "firmware" / "components" / "elder" / "src" / "sync.c",
+    ]
+    _c13_arr = re.compile(
+        r"^\s*[A-Za-z_][A-Za-z0-9_ \t\*]*\b[A-Za-z_][A-Za-z0-9_]*"
+        r"\s*\[\s*ELDER_REMINDER_MAX\s*\]\s*;")
+    _c13_bad: list[str] = []
+    _c13_scanned = 0
+    for _f in _c13_files:
+        if not _f.is_file():
+            continue
+        _c13_scanned += 1
+        _in_typedef = False
+        for _ln, _line in enumerate(
+                _f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            # 只要进了**任何** struct 体就算"不是栈上"：文件级 `static struct {...} g;`
+            # 与 `typedef struct {...} x_t;` 都是静态存储，都安全。
+            # （第一版只认 `typedef struct`，把 reminder.c 里 `static struct {...} g;`
+            #  的 4 个成员数组误判成栈上 —— 门禁的第一版先要自己不误报。）
+            if re.search(r"\bstruct\b", _line) and "{" in _line:
+                _in_typedef = True
+            if _in_typedef and re.match(r"^\}\s*[A-Za-z_]", _line):
+                _in_typedef = False
+                continue
+            if _c13_arr.match(_line) and not _in_typedef:
+                _c13_bad.append(f"{_f.name}:{_ln} {_line.strip()}")
+    if _c13_scanned == 0:
+        check("C13 提醒表定长数组不压任务栈", SKIP,
+              "reminder.c / sync.c 都不存在，本项无判据可查")
+    else:
+        check(
+            "C13 提醒表定长数组只在 typedef struct 里（不许压任务栈）",
+            not _c13_bad,
+            ("⚠️ 这些定长数组出现在了函数栈上：" + "；".join(_c13_bad[:6]) +
+             "。ELDER_REMINDER_MAX 条 × 每条几十字节，叠起来会把 8KB 的 "
+             "elder_sync 任务栈压穿（真机表现是每轮同步重启一次、提醒全失效）。"
+             "请放进 typedef struct 再用 heap_caps_malloc 分配，"
+             "参考 reminder.c 的 rmd_merge_scratch_t 与 sync.c 的 sync_rmd_buf_t。")
+            if _c13_bad else
+            f"{_c13_scanned} 个文件里的提醒表数组都在 typedef struct 内（堆上）",
+            fatal=True,
+        )
+
+    # --------- C14 分区表布局自洽（2026-10-29 NVS 扩容 0x4000 → 0x10000）
+    # 分区表是"改错一个数字就整机变砖"的文件，而 IDF 自己的编译期检查只保证
+    # **不重叠、不越界**，它不保证：
+    #   ① nvs 的起始偏移没被挪 —— 挪了照样编译通过，但存量设备升级后 NVS
+    #      里的提醒表 / WiFi 凭据 / 启动计数全部读不出来（起点变了 = 换了一块
+    #      空白区）。老人设备要重新配网、提醒表靠服务端重下发，现场极难解释。
+    #   ② nvs 没被改小 —— evtq 一条 blob 就 2312 字节 ≈ 90 个 entry，
+    #      16KB 分区（504 entry、实测可用 53）根本写不进去，而 nvs_set_blob
+    #      失败是**静默**的，离线回执会悄悄丢。
+    #   ③ ota_0 / assets 的偏移没动 —— 一动，所有存量设备都必须整机重刷
+    #      （app 与 8MB 形象包都错位）。
+    # 这三条都是"编译全绿、上机才发现"的形态，所以必须在这里拦。
+    _c14_csv = ROOT / "firmware" / "xiaozhi" / "partitions" / "v2" / "16m.csv"
+    _c14_bad: list[str] = []
+    _c14_info = ""
+    if not _c14_csv.is_file():
+        _c14_bad.append("缺 partitions/v2/16m.csv")
+    else:
+        def _num(s: str) -> int:
+            s = s.strip()
+            if s.upper().endswith("M"):
+                return int(s[:-1]) * 1024 * 1024
+            if s.upper().endswith("K"):
+                return int(s[:-1]) * 1024
+            return int(s, 0)
+
+        _parts: list[tuple[str, int | None, int]] = []
+        for _ln, _line in enumerate(
+                _c14_csv.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            _line = _line.split("#", 1)[0].strip()
+            if not _line:
+                continue
+            _cols = [c.strip() for c in _line.split(",")]
+            if len(_cols) < 5:
+                _c14_bad.append(f"第 {_ln} 行列数不足 5")
+                continue
+            try:
+                _off = _num(_cols[3]) if _cols[3] else None
+                _sz = _num(_cols[4])
+            except ValueError:
+                _c14_bad.append(f"第 {_ln} 行 offset/size 不是数字")
+                continue
+            _parts.append((_cols[0], _off, _sz))
+
+        # offset 留空 = 紧跟上一个分区（ota_1 就是这么写的）
+        _resolved: list[tuple[str, int, int]] = []
+        _cursor = 0
+        for _name, _off, _sz in _parts:
+            _real = _cursor if _off is None else _off
+            _resolved.append((_name, _real, _sz))
+            _cursor = _real + _sz
+
+        for _i, (_name, _off, _sz) in enumerate(_resolved):
+            if _off % 0x1000:
+                _c14_bad.append(f"{_name} offset 0x{_off:x} 未按 4KB 对齐")
+            if _sz <= 0 or _sz % 0x1000:
+                _c14_bad.append(f"{_name} size 0x{_sz:x} 未按 4KB 对齐")
+            if _i + 1 < len(_resolved):
+                _nn, _no, _ = _resolved[_i + 1]
+                if _off + _sz > _no:
+                    _c14_bad.append(
+                        f"{_name}(0x{_off:x}+0x{_sz:x}) 压到 {_nn}(0x{_no:x})")
+
+        _end = (_resolved[-1][1] + _resolved[-1][2]) if _resolved else 0
+        if _end > 16 * 1024 * 1024:
+            _c14_bad.append(f"末尾 0x{_end:x} 超出 16MB flash")
+
+        _by = {n: (o, s) for n, o, s in _resolved}
+        if "nvs" not in _by:
+            _c14_bad.append("没有 nvs 分区")
+        else:
+            _no, _ns = _by["nvs"]
+            if _no != 0x9000:
+                _c14_bad.append(
+                    f"nvs 起点被挪到 0x{_no:x}（必须 0x9000）—— "
+                    "挪起点 = 存量设备的提醒表/WiFi 凭据全部作废")
+            if _ns < 0x10000:
+                _c14_bad.append(
+                    f"nvs 只有 0x{_ns:x}（2026-10-29 已扩到 0x10000）—— "
+                    "evtq 一条 blob 约 90 entry，缩回去会静默写不进")
+        if _by.get("ota_0", (0, 0))[0] != 0x20000:
+            _c14_bad.append("ota_0 起点不是 0x20000（app 偏移一变必须整机重刷）")
+        if _by.get("assets", (0, 0))[0] != 0x800000:
+            _c14_bad.append("assets 起点不是 0x800000")
+
+        _c14_info = (f"{len(_resolved)} 个分区，nvs "
+                     f"0x{_by.get('nvs', (0, 0))[0]:x}+0x{_by.get('nvs', (0, 0))[1]:x}"
+                     f"，末尾 0x{_end:x}")
+
+    check("C14 分区表布局自洽（nvs 起点/大小、app 与 assets 偏移不许变）",
+          not _c14_bad,
+          ("⚠️ " + "；".join(_c14_bad[:5])) if _c14_bad else _c14_info,
+          fatal=True)
+
+    # --------- C15 提醒回执的 due_at 必须指向「本次实例」（R2）
+    # 2026-10-31 用户实报：8 点的服药提醒，20:49 子女端在 APP 上点了代确认，
+    # 设备红灯一直闪。库里同一件事裂成三行：
+    #     id=107/108 due_at=08:27:11   ← 真正触发过的那两次，永远等不到确认
+    #     id=109     due_at=20:58:58   ← due_at 与 confirmed_at 逐秒相同
+    #     id=110     due_at=20:59:09
+    # 服务端按 (reminder_id, due_at) 定位实例（device_api.py 找不到就 db.add
+    # 新建），due_at 一旦变成"上报那一刻"就等于换了一个实例 ⇒ 原实例永远不
+    # 确认 + 凭空多一条假记录，依从率把一次服药算成三次。
+    # 两个口子，缺一不可：
+    #   ① reminder.c 的 replace_all 用 memset 整表重建，却只继承 state /
+    #      fired_today / confirm_deadline_us —— fired_due_at 跟着被清零。
+    #      于是**一次普通心跳同步**就能把"8 点那一次"打成 0。
+    #   ② sync.c 的 on_reminder_state 拿 0 兜底成 time(NULL)。
+    # 都是"编译全绿、单测全绿，只有真实数据量 + 真实跨天才会暴露"的形态，
+    # 所以必须在编译前按代码位拦住。
+    _c15_rmd = ROOT / "firmware" / "components" / "elder" / "src" / "reminder.c"
+    _c15_sync = ROOT / "firmware" / "components" / "elder" / "src" / "sync.c"
+
+    def _func_body(code: str, name: str) -> str | None:
+        """按花括号配平切出函数体（含外层大括号）。取不到返回 None。
+
+        为什么不用"整文件子串匹配"：`fired_due_at = old_due[` 这种判据一旦
+        放宽到全文件，别处（例如某次实验代码、某个无关函数）出现一次就能
+        让断言假绿。要防的是"这一条继承没写"，不是"文件里提过这个名字"。
+        """
+        m = re.search(r"\b" + re.escape(name) + r"\s*\(", code)
+        if not m:
+            return None
+        i = code.find("{", m.end())
+        if i < 0:
+            return None
+        depth = 0
+        for j in range(i, len(code)):
+            if code[j] == "{":
+                depth += 1
+            elif code[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    return code[i:j + 1]
+        return None
+
+    if not _c15_rmd.is_file() or not _c15_sync.is_file():
+        check("C15 提醒回执 due_at 指向本次实例", SKIP,
+              "reminder.c / sync.c 不存在，本项无判据可查")
+    else:
+        _rmd_code = _strip_comments(
+            _c15_rmd.read_text(encoding="utf-8", errors="replace"))
+        _sync_code = _strip_comments(
+            _c15_sync.read_text(encoding="utf-8", errors="replace"))
+        _c15_bad: list[str] = []
+
+        _ra = _func_body(_rmd_code, "elder_reminder_replace_all")
+        if _ra is None:
+            _c15_bad.append("取不到 elder_reminder_replace_all() 的函数体")
+        else:
+            _m_wipe = re.search(r"memset\s*\(\s*g\s*\.\s*table\s*\.\s*items", _ra)
+            _m_snap = re.search(
+                r"old_due\s*\[[^\]]*\]\s*=\s*g\s*\.\s*table\s*\.\s*items\s*"
+                r"\[[^\]]*\]\s*\.\s*fired_due_at", _ra)
+            _m_inherit = re.search(r"fired_due_at\s*=\s*old_due\s*\[", _ra)
+            if _m_wipe is None:
+                # 整表重建的写法变了，判据本身失效 —— 显式报出来让人复核，
+                # 绝不"取不到就 SKIP"（那等于让断言永远不执行）。
+                _c15_bad.append(
+                    "replace_all 里找不到整表重建（memset(g.table.items)）—— "
+                    "实现已变，本判据失效，请人工复核运行态继承")
+            else:
+                if _m_snap is None:
+                    _c15_bad.append(
+                        "replace_all 没有快照 fired_due_at（old_due[i] = "
+                        "g.table.items[i].fired_due_at）")
+                elif _m_snap.start() > _m_wipe.start():
+                    _c15_bad.append(
+                        "fired_due_at 的快照写在 memset 之后 —— 快照到的是空表")
+                if _m_inherit is None:
+                    _c15_bad.append(
+                        "replace_all 的运行态继承里没有 fired_due_at"
+                        "（一次心跳同步就把本次实例的到期时刻清零）")
+
+        _on = _func_body(_sync_code, "elder_sync_on_reminder_state")
+        if _on is None:
+            _c15_bad.append("取不到 elder_sync_on_reminder_state() 的函数体")
+        else:
+            _n_now = len(re.findall(r"\btime\s*\(\s*NULL\s*\)", _on))
+            if _n_now:
+                _c15_bad.append(
+                    f"on_reminder_state 里仍有 {_n_now} 处 time(NULL) 兜底 "
+                    "—— 回执会被挂到上报那一刻，服务端据此新建假实例")
+            if "due_of_item(" not in _on:
+                _c15_bad.append(
+                    "on_reminder_state 没走 due_of_item() 取到期时刻")
+
+        _doi = _func_body(_sync_code, "due_of_item")
+        if _doi is None:
+            _c15_bad.append("缺 due_of_item()：due_at 的兜底没有单点实现")
+        else:
+            if "tm_hour" not in _doi or "tm_min" not in _doi:
+                _c15_bad.append(
+                    "due_of_item() 的兜底没用条目自己的 hour/minute 拼计划时刻")
+            if "mktime" not in _doi:
+                _c15_bad.append(
+                    "due_of_item() 没用 mktime 把计划时刻转成绝对时间")
+
+        check("C15 提醒回执的 due_at 必须指向「本次实例」（R2）",
+              not _c15_bad,
+              ("⚠️ " + "；".join(_c15_bad[:5]) +
+               "。服务端按 (reminder_id, due_at) 定位实例，due_at 一变就等于"
+               "换了一条记录：原实例永远等不到确认（红灯一直闪），同时凭空"
+               "多出一条 due_at == confirmed_at 的假记录，依从率把一次服药"
+               "算成三次。") if _c15_bad else
+              "replace_all 在整表重建前快照并继承了 fired_due_at；"
+              "sync 层用 due_of_item() 按计划时刻兜底，无 time(NULL)",
+              fatal=True)
+
+    # ------------------------------------------------ C16 屏保必须只在待机态
+    # 2026-11-01 真机：老人沉默停在聆听态，屏幕换成了待机动态图案，字幕还是
+    # 「聆听中」、灯还是蓝色 —— 三处互相打架。根因是 AntiBurnInStep() 只看
+    # 「界面静止了多久」，不看设备在干什么，把**待机指示灯**播到了工作态上。
+    #
+    # 这条判据是"编译全绿、串口无异常、只有老人盯着屏幕才会发现"的形态：
+    # 没有断言、没有崩溃、没有日志异常，唯一证据是屏幕和字幕不一致。所以
+    # 必须在编译前按代码位拦住。
+    #
+    # 判据按**代码位**判，不整文件子串匹配：device_idle_ 这个标识符在
+    # 头文件注释、StartAntiBurnInTimer 的注册回调里都出现，全文件匹配
+    # 等于"提过这个名字就算过"，防不住"判据被删掉"。
+    _c16_cc = ROOT / "firmware" / "xiaozhi" / "main" / "display" / "lcd_display.cc"
+    if not _c16_cc.is_file():
+        check("C16 防烧屏屏保只在待机态跑", False,
+              "lcd_display.cc 不存在 —— 本项无判据可查（文件被上游同步冲掉？）",
+              fatal=True)
+    else:
+        _c16_code = _strip_comments(
+            _c16_cc.read_text(encoding="utf-8", errors="replace"))
+        _c16_bad: list[str] = []
+
+        # 用 "LcdDisplay::AntiBurnInStep" 而不是裸函数名：裸名第一次出现的
+        # 位置是 StartAntiBurnInTimer 里的那句 `->AntiBurnInStep();` 调用，
+        # _func_body 会从那里往后找第一个 `{` —— 现在恰好落在定义上，属于
+        # 侥幸。带类名限定符才能稳定锚到定义本身。
+        _c16_body = _func_body(_c16_code, "LcdDisplay::AntiBurnInStep")
+        if _c16_body is None:
+            _c16_bad.append("取不到 LcdDisplay::AntiBurnInStep() 的函数体")
+        else:
+            _m_guard = re.search(r"if\s*\(\s*!\s*device_idle_\s*\)", _c16_body)
+            # 锚点从 PlayDefault() 换成 StartIdleMarquee()：2026-11-03 待机熊猫
+            # 删除、改由待机跑马灯承担待机指示，播图入口跟着改名。
+            _m_play = re.search(r"\bStartIdleMarquee\s*\(", _c16_body)
+            if _m_guard is None:
+                _c16_bad.append(
+                    "AntiBurnInStep() 里没有 `if (!device_idle_) return;` 判据"
+                    "—— 非待机态也会把待机指示灯（跑马灯）播上去")
+            elif _m_play is not None and _m_guard.start() > _m_play.start():
+                _c16_bad.append(
+                    "device_idle_ 判据写在 StartIdleMarquee() 之后 —— 图已经"
+                    "换掉了，判据形同虚设")
+            # 静态兜底轮播（SetEmotion 换随机表情）同样会让人以为状态变了，
+            # 所以判据必须在函数**最前面**：以 lv_tick_elaps 判据为锚，
+            # 要求 device_idle_ 出现在它之前。
+            _m_tick = re.search(r"lv_tick_elaps\s*\(\s*last_ui_change_tick_\s*\)",
+                                _c16_body)
+            if _m_guard is not None and _m_tick is not None \
+                    and _m_guard.start() > _m_tick.start():
+                _c16_bad.append(
+                    "device_idle_ 判据写在 60 秒静止判据之后 —— 要求放在函数"
+                    "最前面，才能同时挡住静态兜底轮播")
+
+        # 反向失效：判据永远为 false 时待机指示灯再也起不来（老人失去"要不要
+        # 喊唤醒词"的唯一依据）。所以要确认注册回调里真的给它赋了值。
+        _c16_start = _func_body(_c16_code, "LcdDisplay::StartAntiBurnInTimer")
+        if _c16_start is None:
+            _c16_bad.append("取不到 LcdDisplay::StartAntiBurnInTimer() 的函数体")
+        else:
+            if "RegisterStateChangeCallback" not in _c16_start:
+                _c16_bad.append(
+                    "StartAntiBurnInTimer() 没注册状态回调 —— device_idle_ "
+                    "永远是初始 false，待机跑马灯再也不会出现")
+            elif not re.search(r"device_idle_\s*=\s*\(\s*cur\s*==", _c16_start):
+                _c16_bad.append(
+                    "状态回调里没有 `device_idle_ = (cur == kDeviceStateIdle)` "
+                    "—— 标志位没人写，判据恒 false")
+
+        check("C16 防烧屏屏保只在待机态跑（非待机态不许播待机跑马灯）",
+              not _c16_bad,
+              ("⚠️ " + "；".join(_c16_bad[:5]) +
+               "。待机跑马灯是「硬件是否在监听声音」的唯一指示灯，播到聆听/"
+               "播报态上等于告诉老人可以喊唤醒词 —— 实际喊了会打断当前这轮，"
+               "越急越乱。") if _c16_bad else
+              "AntiBurnInStep() 首行判 device_idle_，非待机态直接返回；"
+              "标志由 StartAntiBurnInTimer() 注册的状态回调写入",
+              fatal=True)
+
+    # ------------------------------------------- C17 表情资源必须是 cbin
+    # 2026-11-02：表情图从「PNG 原样打包 + 设备端 lodepng 每次重绘解一遍」
+    # 改成「打包期转 cbin（裸 RGB565A8），设备端零解码」。
+    #
+    # 这条链路有两个**静默失败**面，编译期全绿、串口也不报错：
+    #   ① 打包退回 PNG：assets 里又出现 .png，设备端拿到 PNG 字节当 cbin 头
+    #      读 ⇒ 表情不显示（有自检时报错、没自检时花屏）。
+    #   ② cbin 头写错：头是 lv_img_dsc_t 的**内存镜像**，28 字节、位域落序，
+    #      写错一个字段（尤其把 data 偏移当 24、或 stride 写成 w）就是整屏
+    #      花屏/白屏 —— 与 2026-10-22 那次 cbin 字库版本耦合白屏同一类。
+    #
+    # 所以这里做三件事：把转换器**真的跑一遍**（不是看代码猜）、用**独立的
+    # 解析器**逐字段校验产物（不复用转换器的 struct 格式，否则等于自己证明
+    # 自己）、再静态确认打包侧没有「PNG 原样拷贝」的回头路。
+    #
+    # ⚠️ 源 PNG 有两个来源，**两个都要扫**：
+    #   ① managed_components/*xiaozhi-fonts/png —— twemoji_32/64，组件还没
+    #      下载时不存在（CI 第一次自检必然如此），那时只剩 ② 的判据；
+    #   ② main/assets/emoji/* —— 本仓自己入库的素材（Fluent 3D 128）。它在
+    #      git 里，永远存在。
+    #
+    # 2026-11-03 加 ② 的原因：表情换成 Fluent 3D 之后，素材从 managed_components
+    # 搬进了仓库（那边被 .gitignore 忽略，CI 浅克隆取不到）。如果这里还只扫 ①，
+    # 新素材就**完全不过门禁** —— 屏上花不花全靠运气，这是最坏的一种绿。
+    _c17_png_roots: list[Path] = []
+
+    _mc_dir = XIAOZHI / "managed_components"
+    if _mc_dir.is_dir():
+        for _cand in sorted(_mc_dir.glob("*xiaozhi-fonts")):
+            if (_cand / "png").is_dir():
+                _c17_png_roots.append(_cand / "png")
+                break
+
+    _repo_emoji_root = XIAOZHI / "main" / "assets" / "emoji"
+    if _repo_emoji_root.is_dir():
+        _c17_png_roots.append(_repo_emoji_root)
+
+    _c17_bad: list[str] = []
+
+    # ---- (a) 静态：打包侧不许再有 PNG 原样拷贝 ----
+    # ⚠️ 打包脚本是 **Python**，不能用上面的 _func_body（它按 C 的花括号配平
+    # 切函数体）——对 .py 用它会切出完全无关的一段，判据就成了瞎判。
+    def _c17_py_body(src: str, name: str) -> str | None:
+        """按缩进切出 Python 函数体（含 def 行，到下一个同级语句为止）。"""
+        lines = src.splitlines()
+        start = None
+        for i, ln in enumerate(lines):
+            if ln.lstrip().startswith(f"def {name}("):
+                start = i
+                break
+        if start is None:
+            return None
+        indent = len(lines[start]) - len(lines[start].lstrip())
+        out = [lines[start]]
+        for ln in lines[start + 1:]:
+            if ln.strip() and (len(ln) - len(ln.lstrip())) <= indent:
+                break
+            out.append(ln)
+        return "\n".join(out)
+
+    _c17_bda = XIAOZHI / "scripts" / "build_default_assets.py"
+    if not _c17_bda.is_file():
+        _c17_bad.append("scripts/build_default_assets.py 不存在")
+    else:
+        _c17_body = _c17_py_body(
+            _c17_bda.read_text(encoding="utf-8", errors="replace"),
+            "process_emoji_collection")
+        if _c17_body is None:
+            _c17_bad.append("取不到 process_emoji_collection() 的函数体")
+        else:
+            if "png_to_cbin(" not in _c17_body:
+                _c17_bad.append("process_emoji_collection() 没调用 png_to_cbin()")
+            if "copy_file(" in _c17_body:
+                _c17_bad.append("process_emoji_collection() 里还有 copy_file() —— "
+                                "PNG 又被原样拷进 assets 了")
+            if ".bin" not in _c17_body:
+                _c17_bad.append("process_emoji_collection() 没有把产物命名成 .bin")
+
+    # ---- (b) 静态：设备端必须用 cbin 图并过自检 ----
+    _c17_acc = XIAOZHI / "main" / "assets.cc"
+    if not _c17_acc.is_file():
+        _c17_bad.append("main/assets.cc 不存在")
+    else:
+        _c17_acc_code = _strip_comments(
+            _c17_acc.read_text(encoding="utf-8", errors="replace"))
+        if "new LvglCBinImage(ptr)" not in _c17_acc_code:
+            _c17_bad.append("assets.cc 的表情分支没有 `new LvglCBinImage(ptr)`")
+        if "new LvglRawImage(ptr, size)" in _c17_acc_code:
+            _c17_bad.append("assets.cc 里还有 `new LvglRawImage(ptr, size)` —— "
+                            "表情又回到运行时解码 PNG 了")
+        if "IsValidEmojiCbin(" not in _c17_acc_code:
+            _c17_bad.append("assets.cc 没有调 IsValidEmojiCbin() —— 坏头会被"
+                            "直接塞进表情集合（花屏/白屏）")
+
+    # ---- (c) 动态：跑一遍转换器，用独立解析器校验产物 ----
+    _c17_total = 0
+    if not _c17_png_roots:
+        # 两个来源都不存在（组件没下载 + 仓库内也没素材目录）⇒ 动态部分无判据；
+        # 但静态问题照样要拦。
+        if _c17_bad:
+            check("C17 表情资源必须是打包期转好的 cbin（RGB565A8 零解码）",
+                  False, "⚠️ " + "；".join(_c17_bad[:6]), fatal=True)
+        else:
+            check("C17 表情资源必须是打包期转好的 cbin（RGB565A8 零解码）",
+                  SKIP,
+                  "managed_components/*xiaozhi-fonts/png 与 main/assets/emoji 都不"
+                  "存在 ⇒ 只做了静态部分：打包侧已转 cbin、设备端已用 "
+                  "LvglCBinImage + 头自检。")
+    else:
+        import importlib.util
+
+        _c17_mod = None
+        _c17_mod_err = ""
+        _c17_py = XIAOZHI / "scripts" / "emoji_cbin.py"
+        try:
+            _spec = importlib.util.spec_from_file_location("_emoji_cbin", _c17_py)
+            _c17_mod = importlib.util.module_from_spec(_spec)
+            _spec.loader.exec_module(_c17_mod)
+        except Exception as exc:            # noqa: BLE001 - 要把原因打进详情
+            _c17_mod_err = f"加载 scripts/emoji_cbin.py 失败: {exc}"
+
+        def _c17_parse(blob: bytes) -> tuple[tuple[int, int] | None, str]:
+            """按 cbin 头的**字节表**独立解析（不复用转换器的打包代码）。
+
+            字段偏移逐条写字面量：0=magic 1=cf 2..3=flags 4..5=w 6..7=h
+            8..9=stride 10..11=reserved_2 12..15=data_size 16..19=data 偏移
+            20..23/24..27=reserved。头长 28（lv_img_dsc_t = 12 字节 header
+            + data_size + data + reserved + reserved_2）。
+            """
+            if len(blob) < 28:
+                return None, f"只有 {len(blob)} 字节，不足 28 字节头"
+            magic = blob[0]
+            cf = blob[1]
+            flags = int.from_bytes(blob[2:4], "little")
+            w = int.from_bytes(blob[4:6], "little")
+            h = int.from_bytes(blob[6:8], "little")
+            stride = int.from_bytes(blob[8:10], "little")
+            rsv2 = int.from_bytes(blob[10:12], "little")
+            data_size = int.from_bytes(blob[12:16], "little")
+            data_off = int.from_bytes(blob[16:20], "little")
+            rsv_a = int.from_bytes(blob[20:24], "little")
+            rsv_b = int.from_bytes(blob[24:28], "little")
+            errs = []
+            if magic != 0x19:
+                errs.append(f"magic=0x{magic:02x}（应 0x19）")
+            if cf != 0x14:
+                errs.append(f"cf=0x{cf:02x}（应 0x14 RGB565A8）")
+            if flags != 0:
+                errs.append(f"flags={flags}（应 0）")
+            if w == 0 or h == 0:
+                errs.append(f"宽高 {w}x{h}")
+            if stride != w * 2:
+                errs.append(f"stride={stride}（应 w*2={w * 2}）")
+            if rsv2 != 0:
+                errs.append(f"reserved_2={rsv2}（应 0）")
+            if data_off != 28:
+                errs.append(f"data 偏移={data_off}（应 28）")
+            if data_size != stride * h + w * h:
+                errs.append(f"data_size={data_size}（应 stride*h+w*h="
+                            f"{stride * h + w * h}）")
+            if len(blob) != 28 + data_size:
+                errs.append(f"文件长 {len(blob)}（应 28+data_size="
+                            f"{28 + data_size}）")
+            if rsv_a or rsv_b:
+                errs.append("reserved 非 0")
+            return (w, h), "；".join(errs)
+
+        if _c17_mod is None:
+            _c17_bad.append(_c17_mod_err)
+        else:
+            _c17_checked = 0
+            # 两个根目录都要过一遍。错误信息带上根目录名，否则 twemoji_64 与
+            # fluent3d_128 同时存在时，光看 "neutral.png" 分不清是哪一套。
+            for _root in _c17_png_roots:
+                _root_tag = _root.name
+                for _coll in sorted(p for p in _root.iterdir() if p.is_dir()):
+                    _pngs = sorted(_coll.glob("*.png"))
+                    if not _pngs:
+                        continue
+                    _c17_total += len(_pngs)
+                    for _png in _pngs:
+                        _tag = f"{_root_tag}/{_coll.name}/{_png.name}"
+                        try:
+                            _blob = _c17_mod.png_to_cbin(str(_png))
+                        except Exception as exc:   # noqa: BLE001
+                            _c17_bad.append(f"{_tag} 转换抛异常: {exc}")
+                            continue
+                        _wh, _why = _c17_parse(_blob)
+                        if _why:
+                            _c17_bad.append(f"{_tag}: {_why}")
+                            continue
+                        # 与源 PNG 的 IHDR 对账（宽高必须一致，否则就是转错图）
+                        _raw = _png.read_bytes()
+                        if _raw[:8] != b"\x89PNG\r\n\x1a\n":
+                            _c17_bad.append(f"{_tag} 不是 PNG")
+                            continue
+                        _pw = int.from_bytes(_raw[16:20], "big")
+                        _ph = int.from_bytes(_raw[20:24], "big")
+                        if _wh != (_pw, _ph):
+                            _c17_bad.append(
+                                f"{_tag}: 产物 {_wh[0]}x{_wh[1]} "
+                                f"≠ 源图 {_pw}x{_ph}")
+                            continue
+                        # 本仓自己入库的 fluent3d_* 素材钉死 128×128。
+                        #
+                        # 上面那条「产物 vs 源图 IHDR 对账」挡的是"转错图"，
+                        # 它有个盲区：转换器从 IHDR 取宽高，所以**任何**尺寸的
+                        # 合法 PNG 都自洽通过。于是「有人把一张表情误存成
+                        # 64×64」不会被拦 —— 屏上那张会糊，而构建全绿。
+                        # 2026-11-03 补：新素材换成 Fluent 3D 后，换图成了日常
+                        # 操作，这个盲区的触发概率不再可以忽略。
+                        #
+                        # 只对 fluent3d_* 生效，不碰 twemoji_32/64 —— 那两套
+                        # 本来就是 32/64 混着的，写死会误伤。
+                        if (_coll.name.startswith("fluent3d_")
+                                and (_pw, _ph) != (128, 128)):
+                            _c17_bad.append(
+                                f"{_tag}: 期望 128x128，实际 {_pw}x{_ph}")
+                            continue
+                        _c17_checked += 1
+            # 一一对应：产物数量必须等于源 PNG 数量（每个 PNG 都过了一遍）
+            if _c17_total == 0:
+                _c17_bad.append(
+                    "、".join(str(p) for p in _c17_png_roots) + " 下没有任何 PNG")
+            elif _c17_checked != _c17_total:
+                _c17_bad.append(f"只有 {_c17_checked}/{_c17_total} 张 PNG 通过校验")
+
+        check("C17 表情资源必须是打包期转好的 cbin（RGB565A8 零解码）",
+              not _c17_bad,
+              ("⚠️ " + "；".join(_c17_bad[:6]) +
+               "。设备端拿到坏头会把随机字节当 w/h/stride 读，症状是整屏"
+               "花屏/白屏（2026-10-22 同类事故），编译和串口都不会报。"
+               ) if _c17_bad else
+              f"{_c17_total} 张 PNG 全部转出合法 cbin（头 28 字节 / magic "
+              f"0x19 / cf 0x14 / stride=w*2 / data_size 自洽 / 宽高与源图一致）；"
+              "打包侧无 PNG 原样拷贝，设备端走 LvglCBinImage + 头自检",
+              fatal=True)
+
+    # ------------------------------------------------------ 汇总
+    failed = [r for r in results if not r[1] and r[3]]
+    warned = [r for r in results if not r[1] and not r[3]]
+    passed = len(results) - len(failed) - len(warned) - len(skipped)
+    print("\n" + "=" * 68)
+    print(f"共 {len(results)} 条：通过 {passed}，失败 {len(failed)}，"
+          f"警告 {len(warned)}，跳过 {len(skipped)}")
+    for n, _ok, _d, _f in failed:
+        print(f"  ✗ {n}")
+    for n, _ok, _d, _f in warned:
+        print(f"  ! {n}")
+    print("=" * 68)
+
+    if failed:
+        print("\n**先修掉上面的失败项再编译** —— 带着过期配置编译出来的固件，"
+              "\n症状是「改了代码但设备行为没变」，比不编译更难排查。")
+        return 1
+    if warned and args.strict:
+        return 1
+    if warned:
+        print("\n有警告项，已放行（--strict 会拦）。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
