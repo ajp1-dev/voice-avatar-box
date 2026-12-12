@@ -187,6 +187,12 @@ jobs:
       - name: AGC / 降噪 生效性（静态）
         run: python tools/smoke_afe_agc_ns.py
 
+      # 2026-11-03 实报四条的固件半边（长按服药确认有声音 / 服药卡片药名
+      # 剂量 / 按键唤醒解冷却不寒暄）。原在 elder-xiaomi 后端冒烟里，仓库
+      # 拆分后随 firmware/ 迁入本仓；服务端半边留在 ajp1-backend。
+      - name: 服药确认 / 服药卡片 / 按键唤醒（静态接线）
+        run: python tools/smoke_voice_input_medcard_fw.py
+
   build:
     name: 编译 ESP32-S3 固件
     runs-on: ubuntu-latest
