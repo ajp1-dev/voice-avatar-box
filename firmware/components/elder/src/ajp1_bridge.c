@@ -40,7 +40,7 @@
 #include <string.h>
 #include <time.h>
 
-#include "esp_app_format.h"
+#include "esp_app_desc.h" /* esp_app_desc_t/esp_app_get_description（IDF 5.5 头文件已拆分） */
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_mac.h"
