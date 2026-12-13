@@ -24,6 +24,10 @@ idf_component_register(
         # C 里 include 不了。对外只暴露 elder_wifi_change.h 的纯 C 接口，
         # 供同目录的 sync.c 调用。
         "src/wifi_change.cc"
+        # AJP1 网关胶水（第③b期）。照 rtc_ds1302.c 先例无条件加入：
+        # 文件内部用 CONFIG_ELDER_AJP1_ENABLE 条件编译，关时是空实现
+        # （函数为空操作/返回 false），开时音箱作 AJP1 网关。
+        "src/ajp1_bridge.c"
     INCLUDE_DIRS "include"
     REQUIRES
         driver
@@ -41,6 +45,11 @@ idf_component_register(
         # 漏了它 net.c 直接 fatal error: esp_crt_bundle.h: No such file。
         mbedtls
         json
+        # AJP1 协议组件（第③b期，ajp1_bridge.c 用其头文件与符号）。
+        # 无条件 REQUIRES：ELDER_AJP1_ENABLE 关时 ajp1 仍参与编译，
+        # 但无调用方、链接期 gc-sections 回收，行为零变化。组件由
+        # tools/merge_to_xiaozhi.py 与 elder 一同拷入 xiaozhi 树。
+        ajp1
     # wifi_change.cc 用到的头文件在下面几个组件里，**必须显式声明**：
     #   * esp_wifi / esp_netif —— wifi_station.h 直接 include esp_wifi_types_generic.h
     #     和 esp_netif.h，漏了就是 fatal error: No such file；

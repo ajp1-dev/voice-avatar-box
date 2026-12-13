@@ -198,4 +198,28 @@ menu "老人陪伴 & 提醒助手 (Elder Companion)"
             打开后首次启动会写入两条演示提醒，方便无后端时验证链路。
             正式部署请关闭，避免与后端下发的规则冲突。
 
+    config ELDER_AJP1_ENABLE
+        bool "启用 AJP1 网关（ESP-NOW 适老化设备协议）"
+        default n
+        help
+            默认关闭。关闭时 AJP1 代码不启动、不发任何空口帧，
+            固件行为与未接入 AJP1 时完全一致。
+
+            打开后音箱同时作 AJP1 网关：ESP-NOW 收发线级帧
+            （信标/发现/L2 配对/Data/ACK/Probe）、设备注册表
+            NVS 双槽持久化、事件先打串口日志（MQTT 桥第③c期接）。
+            配对窗口经 elder_ajp1_open_pair_window() 打开
+            （串口/管理面预留，暂无 UI）。
+
+            ⚠️ 共存注意（线级规范 §14）：ESP32-S3 只有一套
+            2.4GHz 射频，ESP-NOW 与 Wi-Fi 时分复用且信道跟随
+            Wi-Fi 关联信道（本实现不主动切信道）。Wi-Fi 未启动
+            或被改 WiFi 试连流程停栈期间网关暂停收发、自动重试，
+            不影响语音与提醒功能。BLE 扫描与 ESP-NOW 接收同跑
+            属乐鑫明示的不稳定组合，本期不启用 BLE 传输。
+
+            首次打开会在 NVS 命名空间 ajp1 生成 home_id、网络
+            根密钥与 hub 身份并持久化；擦除 NVS 等于恢复出厂，
+            已配对设备需全部重新配对。
+
 endmenu

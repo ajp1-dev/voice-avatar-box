@@ -46,6 +46,9 @@
 #include "elder_ui.h"
 #include "elder_net.h"
 #include "elder_sync.h"
+#if CONFIG_ELDER_AJP1_ENABLE
+#include "elder_ajp1.h"  // AJP1 网关胶水（第③b期，默认关，关时零变化）
+#endif
 
 #define TAG "elder.bridge"
 
@@ -1935,6 +1938,14 @@ extern "C" void elder_bridge_start(void)
     //     屏显一个输进去会失败的码比不屏显更糟；
     //  3. 现在由 elder_bind_guide.cc 负责：它在 app.Start() **之前**起任务，
     //     向服务端要真码并周期播报「请使用手机APP或者登录网站进行设备绑定」。
+
+#if CONFIG_ELDER_AJP1_ENABLE
+    // 9) AJP1 网关（第③b期，默认关）：ESP-NOW 适老化设备协议。
+    //    启动失败只打日志，绝不影响语音/提醒；Wi-Fi 未起时任务内自愈。
+    if (!elder_ajp1_start()) {
+        ESP_LOGW(TAG, "AJP1 网关启动失败（见 elder.ajp1 日志），继续运行");
+    }
+#endif
 
     ESP_LOGI(TAG, "elder 组件接入完成；离线提醒可用=%s",
              elder_time_synced() ? "已校时" : "未校时（依赖本地 RTC）");

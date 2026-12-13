@@ -11,6 +11,8 @@ firmware/xiaozhi/ 是上游 xiaozhi-esp32 的只读镜像（由 sync_xiaozhi.py 
 
 本脚本做三件事（全部幂等，可反复执行）：
   1. 拷贝 firmware/components/elder → firmware/xiaozhi/components/elder
+     （及 firmware/components/ajp1 → firmware/xiaozhi/components/ajp1，
+     elder 无条件 REQUIRES ajp1，第③b期起）
   2. 在 firmware/xiaozhi/main/CMakeLists.txt **末尾追加**一段 overlay，
      把 elder 的 .c/.cc 直接编进 main 组件（从而能访问 Application / Display）
   3. 把板卡与 elder 相关的 Kconfig 默认值 **追加**进
@@ -47,6 +49,11 @@ ROOT = Path(__file__).resolve().parent.parent
 ELDER_SRC = ROOT / "firmware" / "components" / "elder"
 XIAOZHI = ROOT / "firmware" / "xiaozhi"
 ELDER_DST = XIAOZHI / "components" / "elder"
+# AJP1 协议组件（第③b期）：elder 的 CMakeLists 无条件 REQUIRES ajp1，
+# 组件必须与 elder 一同拷入 xiaozhi 树，否则 IDF 找不到 ajp1 组件、
+# 整机编译失败（与 ELDER_AJP1_ENABLE 开关无关）。
+AJP1_SRC = ROOT / "firmware" / "components" / "ajp1"
+AJP1_DST = XIAOZHI / "components" / "ajp1"
 MAIN_CMAKE = XIAOZHI / "main" / "CMakeLists.txt"
 MAIN_CC = XIAOZHI / "main" / "main.cc"
 SDK_DEFAULTS = XIAOZHI / "sdkconfig.defaults"
@@ -382,6 +389,16 @@ def merge() -> int:
     n_files = sum(1 for _ in ELDER_DST.rglob("*") if _.is_file())
     print(f"[merge] 组件已同步: {ELDER_DST} ({n_files} 个文件)")
 
+    # 1b) AJP1 组件同机制拷贝（elder REQUIRES ajp1，见 AJP1_SRC 注释）
+    if not AJP1_SRC.is_dir():
+        print(f"[merge] 源组件不存在: {AJP1_SRC}", file=sys.stderr)
+        return 1
+    if AJP1_DST.exists():
+        shutil.rmtree(AJP1_DST)
+    shutil.copytree(AJP1_SRC, AJP1_DST)
+    n_files = sum(1 for _ in AJP1_DST.rglob("*") if _.is_file())
+    print(f"[merge] 组件已同步: {AJP1_DST} ({n_files} 个文件)")
+
     # 2) main/CMakeLists.txt overlay
     if append_overlay(MAIN_CMAKE, CMAKE_OVERLAY):
         print(f"[merge] 已注入: {MAIN_CMAKE}")
@@ -485,12 +502,16 @@ def clean() -> int:
     if ELDER_DST.exists():
         shutil.rmtree(ELDER_DST)
         print(f"[merge] 已删除: {ELDER_DST}")
+    if AJP1_DST.exists():
+        shutil.rmtree(AJP1_DST)
+        print(f"[merge] 已删除: {AJP1_DST}")
     return 0
 
 
 def check() -> int:
     ok = True
     ok &= ELDER_DST.is_dir()
+    ok &= AJP1_DST.is_dir()
     ok &= MAIN_CMAKE.is_file() and BEGIN in MAIN_CMAKE.read_text(encoding="utf-8")
     ok &= MAIN_CC.is_file() and "elder_bridge_start" in MAIN_CC.read_text(encoding="utf-8")
     ok &= SDK_DEFAULTS.is_file() and BEGIN in SDK_DEFAULTS.read_text(encoding="utf-8")
@@ -529,6 +550,7 @@ def check() -> int:
     ok &= sync_now_ok
     print("[merge] 合并状态:", "已合并" if ok else "未合并/不完整")
     print(f"  components/elder : {'OK' if ELDER_DST.is_dir() else 'MISSING'}")
+    print(f"  components/ajp1  : {'OK' if AJP1_DST.is_dir() else 'MISSING'}")
     print(f"  main/CMakeLists  : {'OK' if MAIN_CMAKE.is_file() and BEGIN in MAIN_CMAKE.read_text(encoding='utf-8') else 'MISSING'}")
     print(f"  main/main.cc     : {'OK' if MAIN_CC.is_file() and 'elder_bridge_start' in MAIN_CC.read_text(encoding='utf-8') else 'MISSING'}")
     print(f"  sdkconfig.defaults: {'OK' if SDK_DEFAULTS.is_file() and BEGIN in SDK_DEFAULTS.read_text(encoding='utf-8') else 'MISSING'}")

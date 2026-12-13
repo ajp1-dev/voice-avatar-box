@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AJP1 交叉实现验证（第③a期）：Python 参考实现 vs C 核心层逐字节比对。
+"""AJP1 交叉实现验证（第③a+③b期）：Python 参考实现 vs C 核心层逐字节比对。
 
 Python 侧调用协议仓 tools/verify_vectors.py 的函数与向量变量重新
 生成帧字节（import 时其全部字面断言会先跑一遍，规范字节被改动
@@ -56,6 +56,13 @@ def python_frames(vv) -> dict[str, str]:
         "V13_PRE_FRAME": vv.hx(vv.h13_pre + vv.ct13_pre + vv.tag13_pre),
         "V13_POST_FRAME": vv.hx(vv.h13_post + vv.ct13_post + vv.tag13_post),
         "V4_M3_FRAME": vv.hx(vv.m3_frame),
+        "V4_M4_FRAME": vv.hx(vv.m4_frame),
+        "V4_TRANSCRIPT_HASH": vv.hx(vv.TH),
+        "V6_M1_FRAME": vv.hx(vv.m1b6_frame),
+        "V6_M2_FRAME": vv.hx(vv.m2f6_frame),
+        "V6_M3_FRAME": vv.hx(vv.m3f6),
+        "V6_M4_FRAME": vv.hx(vv.m4f6),
+        "V6_DEVICE_KEY": vv.hx(vv.DK6),
         "V6_K_SHARED": vv.hx(vv.S6),
         "V6_X": vv.hx(vv._uncomp(vv.r6["X"])),
         "V6_Y": vv.hx(vv._uncomp(vv.r6["Y"])),
@@ -63,18 +70,23 @@ def python_frames(vv) -> dict[str, str]:
 
 
 def c_frames() -> dict[str, str]:
-    exe = HERE / "test_ajp1_host"
-    if not exe.exists():
-        subprocess.run(["make", "-C", str(HERE), "test_ajp1_host"],
-                       check=True, capture_output=True)
-    out = subprocess.run([str(exe), "--dump-vectors"],
-                         check=True, capture_output=True, text=True).stdout
     frames = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and all(c in "0123456789ABCDEF"
-                                   for c in parts[1]):
-            frames[parts[0]] = parts[1]
+    for name in ("test_ajp1_host", "test_pair"):
+        exe = HERE / name
+        if not exe.exists():
+            subprocess.run(["make", "-C", str(HERE), name],
+                           check=True, capture_output=True)
+        out = subprocess.run([str(exe), "--dump-vectors"],
+                             check=True, capture_output=True,
+                             text=True).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and all(c in "0123456789ABCDEF"
+                                       for c in parts[1]):
+                if parts[0] in frames and frames[parts[0]] != parts[1]:
+                    raise SystemExit(
+                        f"C 两二进制 dump 冲突：{parts[0]}")
+                frames[parts[0]] = parts[1]
     return frames
 
 

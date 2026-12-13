@@ -120,7 +120,7 @@ jobs:
   # Python↔C 交叉验证（cross_check.py）需要协议仓在场，不进 CI，
   # 本地联调跑；CI 守 C 侧向量字面值。
   ajp1-host-test:
-    name: AJP1 核心层宿主测试（向量逐字节）
+    name: AJP1 核心层宿主测试（向量逐字节+配对+注册表/网关）
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -158,31 +158,55 @@ jobs:
             "[V6] L2 SPAKE2+ 派生" \
             "[NEG] 帧校验负例" \
             "[CBOR] 编解码正负例" \
-            "[REPLAY] 重放窗口与回绕判定表"
+            "[REPLAY] 重放窗口与回绕判定表" \
+            "[PBKDF2/SPAKE2+] w0/w1 派生与单侧计算" \
+            "[V6] L2 SPAKE2+ 四步握手逐字节（状态机对跑）" \
+            "[V4] L1 transcript 拼装与派生纯函数面" \
+            "[BEHAVIOR] 错码失败计退避、锁定、到期释放" \
+            "[BEHAVIOR] L3 默认拒 0x0F、L1 拒 0x01 均不计退避" \
+            "[BEHAVIOR] 窗口未开拒 0x03，错误哈希为 SHA256(M1 payload)[:4]" \
+            "[BEHAVIOR] 未认证 Pair_Error 不计数；超 5 次延迟响应 60 秒" \
+            "[BEHAVIOR] 握手超时中止并清零" \
+            "[BEHAVIOR] 同窗口连续配两台（生产随机路径）；M2 篡改被拒" \
+            "[REG-ALLOC] node_id 分配/冲突/墓碑" \
+            "[REG-SER] 注册表序列化往返/严格校验" \
+            "[SLOT] 双槽保存/加载/坏槽回落/掉电模拟" \
+            "[PAIR-REC] 设备侧配对记录序列化/CRC" \
+            "[GW-FALL] 合法跌倒事件出口 + STORED ACK 逐字节" \
+            "[GW-REJECT] 未配对/AEAD 篡改/坏帧/方向错误" \
+            "[GW-CBOR] level 不一致/必填键/命令区上行/cap 更新" \
+            "[GW-DISC-PROBE] Discover 回调 / Probe 应答" \
+            "[GW-CMD] 命令下行/command_result 对账/过期" \
+            "[GW-ROLLBACK] 0x08 定向通知与限流" \
+            "[GW-BEACON-REVOKE] 信标可验签 / 吊销" \
+            "[GW-PAIR] 真握手对跑/audit 转 gen31/on_paired 写注册表"
           do
             grep -qF "$t" "$LOG" || {
               echo "::error::用例组未执行：$t —— 新增用例可能忘了在 main() 里注册"
               exit 1
             }
           done
-          SUMMARY=$(grep -E '^AJP1 host test: 通过 [0-9]+ 项，失败 [0-9]+ 项$' "$LOG" || true)
-          if [ -z "$SUMMARY" ]; then
-            echo "::error::没找到 AJP1 host test 汇总行，测试未真正运行"
-            exit 1
-          fi
-          echo "断言汇总：$SUMMARY"
-          PASSED=$(echo "$SUMMARY" | sed -E 's/.*通过 ([0-9]+) 项.*/\1/')
-          FAILED=$(echo "$SUMMARY" | sed -E 's/.*失败 ([0-9]+) 项.*/\1/')
-          if [ "$PASSED" -eq 0 ]; then
-            echo "::error::通过数为 0 —— 断言一条都没跑，拒绝假绿"
-            exit 1
-          fi
-          if [ "$FAILED" -ne 0 ]; then
-            echo "::error::失败数为 $FAILED —— AJP1 向量/判定有断言不成立"
-            exit 1
-          fi
+          for suite in "AJP1 host test" "AJP1 pair host test" \
+                       "AJP1 registry/gateway host test"; do
+            SUMMARY=$(grep -E "^$suite: 通过 [0-9]+ 项，失败 [0-9]+ 项$" "$LOG" || true)
+            if [ -z "$SUMMARY" ]; then
+              echo "::error::没找到 $suite 汇总行，测试未真正运行"
+              exit 1
+            fi
+            echo "断言汇总：$SUMMARY"
+            PASSED=$(echo "$SUMMARY" | sed -E 's/.*通过 ([0-9]+) 项.*/\1/')
+            FAILED=$(echo "$SUMMARY" | sed -E 's/.*失败 ([0-9]+) 项.*/\1/')
+            if [ "$PASSED" -eq 0 ]; then
+              echo "::error::$suite 通过数为 0 —— 断言一条都没跑，拒绝假绿"
+              exit 1
+            fi
+            if [ "$FAILED" -ne 0 ]; then
+              echo "::error::$suite 失败数为 $FAILED —— AJP1 向量/判定有断言不成立"
+              exit 1
+            fi
+          done
           {
-            echo "### AJP1 核心层宿主测试"
+            echo "### AJP1 核心层宿主测试（③a 向量 + ③b 配对/注册表/网关）"
             echo
             echo '```'
             cat "$LOG"
