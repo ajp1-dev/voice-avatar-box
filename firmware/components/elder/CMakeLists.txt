@@ -46,6 +46,13 @@ idf_component_register(
         # 漏了它 net.c 直接 fatal error: esp_crt_bundle.h: No such file。
         mbedtls
         json
+        # ajp1_bridge.c（ELDER_AJP1_ENABLE 开时）：esp_app_format.h
+        # （固件版本上报）在 app_format，mqtt_client.h 在 mqtt，
+        # esp_event_base_t 在 esp_event。漏声明只在开形态爆
+        # （firmware-build-ajp1 CI 2026-12-13 抓到）。
+        app_format
+        mqtt
+        esp_event
         # AJP1 协议组件（第③b期，ajp1_bridge.c 用其头文件与符号）。
         # 无条件 REQUIRES：ELDER_AJP1_ENABLE 关时 ajp1 仍参与编译，
         # 但无调用方、链接期 gc-sections 回收，行为零变化。组件由
