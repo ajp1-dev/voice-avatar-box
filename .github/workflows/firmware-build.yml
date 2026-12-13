@@ -193,6 +193,17 @@ jobs:
       - name: 服药确认 / 服药卡片 / 按键唤醒（静态接线）
         run: python tools/smoke_voice_input_medcard_fw.py
 
+      # 仓库拆分后随 firmware/ 迁入的静态门禁（原 elder-xiaomi 后端冒烟）：
+      # 提醒音乐 OGG 资源、灯效两端对齐契约固件半边、APP 返回键桥接。
+      - name: 提醒音乐资源门禁（OGG 结构 / 时长 / 固件接入顺序）
+        run: python tools/smoke_reminder_chime.py
+
+      - name: 灯效两端对齐契约（固件半边，钉死服务端契约值）
+        run: python tools/smoke_lights_fw.py
+
+      - name: APP 返回键桥接（Android 壳 / uni-app back-guard）
+        run: python tools/smoke_app_back_bridge.py
+
   build:
     name: 编译 ESP32-S3 固件
     runs-on: ubuntu-latest
