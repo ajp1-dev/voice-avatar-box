@@ -162,7 +162,7 @@ jobs:
             "[PBKDF2/SPAKE2+] w0/w1 派生与单侧计算" \
             "[V6] L2 SPAKE2+ 四步握手逐字节（状态机对跑）" \
             "[V4] L1 transcript 拼装与派生纯函数面" \
-            "[BEHAVIOR] 错码失败计退避、锁定、到期释放" \
+            "[BEHAVIOR] 错码连续失败3次锁定、指数退避、到期释放" \
             "[BEHAVIOR] L3 默认拒 0x0F、L1 拒 0x01 均不计退避" \
             "[BEHAVIOR] 窗口未开拒 0x03，错误哈希为 SHA256(M1 payload)[:4]" \
             "[BEHAVIOR] 未认证 Pair_Error 不计数；超 5 次延迟响应 60 秒" \
@@ -179,7 +179,14 @@ jobs:
             "[GW-CMD] 命令下行/command_result 对账/过期" \
             "[GW-ROLLBACK] 0x08 定向通知与限流" \
             "[GW-BEACON-REVOKE] 信标可验签 / 吊销" \
-            "[GW-PAIR] 真握手对跑/audit 转 gen31/on_paired 写注册表"
+            "[GW-PAIR] 真握手对跑/audit 转 gen31/on_paired 写注册表" \
+            "[MQTT-TOPIC] 主题拼装/命令主题解析" \
+            "[MQTT-EVENT] CBOR 事件->JSON（§8.3 三十例/必填/整数形态）" \
+            "[MQTT-EVENT-REJECT] 必填缺失/类型错拒绝、非法可选字段跳过" \
+            "[MQTT-GEN] 网关事件30/31/32、合成27、status/devices 快照" \
+            "[MQTT-CMD] 命令 JSON->CBOR/过期/未知/去重" \
+            "[MQTT-QUEUE] 离线队列满策略/L3优先/补发顺序/序列化" \
+            "[MQTT-PACE] 补发节流恒速（后端 10条/秒硬约束）"
           do
             grep -qF "$t" "$LOG" || {
               echo "::error::用例组未执行：$t —— 新增用例可能忘了在 main() 里注册"
@@ -187,7 +194,8 @@ jobs:
             }
           done
           for suite in "AJP1 host test" "AJP1 pair host test" \
-                       "AJP1 registry/gateway host test"; do
+                       "AJP1 registry/gateway host test" \
+                       "AJP1 mqtt host test"; do
             SUMMARY=$(grep -E "^$suite: 通过 [0-9]+ 项，失败 [0-9]+ 项$" "$LOG" || true)
             if [ -z "$SUMMARY" ]; then
               echo "::error::没找到 $suite 汇总行，测试未真正运行"
@@ -206,7 +214,7 @@ jobs:
             fi
           done
           {
-            echo "### AJP1 核心层宿主测试（③a 向量 + ③b 配对/注册表/网关）"
+            echo "### AJP1 核心层宿主测试（③a 向量 + ③b 配对/注册表/网关 + ③c MQTT 桥纯逻辑）"
             echo
             echo '```'
             cat "$LOG"

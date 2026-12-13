@@ -10,9 +10,12 @@
  *   - HKDF 同理：MBEDTLS_HKDF_C 未启用时改走 RFC 5869
  *     extract/expand over HMAC-SHA256（本文件内，主机向量验证）。
  *   - Ed25519：Monocypher（mbedTLS 无 Ed25519，§3.5）。
- *   - P-256 群运算：micro-ecc VLI API（uECC_point_mult/add，
- *     uECC_ENABLE_VLI_API=1 时 uECC_vli.h 正式声明；点加法只有
- *     v2.x 才有，vendoring 取舍见 third_party/README.md）。
+ *   - P-256 群运算：mbedTLS ECP secp256r1（mbedtls_ecp_mul /
+ *     muladd）。原 micro-ecc vendored 源码约 1.9MB，用户决定
+ *     去掉改走 mbedTLS（见 third_party/README.md）；依赖
+ *     CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED（IDF 默认 y，
+ *     未启用时本文件 P-256 fail-closed 返回 false，打开
+ *     CONFIG_ELDER_AJP1_ENABLE 时编译期 #error 明示）。
  *   - 随机数：esp_fill_random（RF 开启时硬件 RNG；RF 关闭时
  *     IDF 用 SAR ADC 噪声源，仍为密码学强度，见 IDF 文档）。
  *
@@ -29,16 +32,21 @@
 #include "esp_random.h"
 #include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
+#include "sdkconfig.h"
 #if defined(MBEDTLS_HKDF_C)
 #include "mbedtls/hkdf.h"
 #endif
-#if defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED)
+#if defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED) || \
+    defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
 #include "mbedtls/ecp.h"
 #endif
 
 #include "monocypher-ed25519.h"
-#include "uECC.h"
-#include "uECC_vli.h"
+
+#if defined(CONFIG_ELDER_AJP1_ENABLE) && \
+    !defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+#error "AJP1 P-256 (SPAKE2+) 需要 CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED=y（ESP-IDF 默认 y；若 sdkconfig 显式关闭，须在 sdkconfig.defaults 覆盖回来，见 elder Kconfig ELDER_AJP1_ENABLE help）"
+#endif
 
 /* len==0 时给底层库一个非 NULL 指针，避免 NULL+0 的未定义行为。 */
 static const uint8_t k_dummy = 0;
@@ -280,13 +288,18 @@ static bool x25519_reject_zero(uint8_t out[AJP1_X25519_LEN])
     return true;
 }
 
-#if defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED)
+#if defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED) || \
+    defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+/* mbedTLS ECP 盲化用 RNG（坐标随机化/标量盲化由库内完成）。 */
 static int esp_rng(void *ctx, unsigned char *out, size_t len)
 {
     (void)ctx;
     esp_fill_random(out, len);
     return 0;
 }
+#endif
+
+#if defined(MBEDTLS_ECP_DP_CURVE25519_ENABLED)
 
 /* out = priv * peer_pub（peer_pub=NULL 时乘基点）。
  * mbedTLS Curve25519 标量乘内部做 clamping（RFC 7748）。 */
@@ -357,78 +370,119 @@ bool ajp1_x25519_pubkey(const uint8_t priv[AJP1_X25519_LEN],
 #endif
 }
 
-/* ---------------- P-256（micro-ecc VLI API） ---------------- */
+/* ---------------- P-256（mbedTLS ECP secp256r1） ---------------- */
 /*
- * 接口边界点形态：未压缩 65B（0x04||X||Y）；micro-ecc 内部
- * X||Y 各 num_words 个 uECC_word_t。只启用 secp256r1 且
- * WORD_SIZE=4（Xtensa）时 num_words=8；下面用运行时查询 +
- * 上限数组，不硬编码字长。
+ * 接口边界点形态：未压缩 65B（0x04||X||Y）。语义与主机
+ * OpenSSL 实现对齐：标量按整数取模 n（>=n 时减 n 一次足够：
+ * n > 2^255，故 2n > 2^256 > 标量）；结果无穷远（标量 ≡ 0、
+ * P + (-P)）无表示法，返回 false；输入点必须 0x04 前缀、在
+ * 曲线上、坐标 < p、非无穷远（read_binary + check_pubkey
+ * 双重校验，后者显式再查不依赖前者内部实现）。
+ * 点加用 mbedtls_ecp_muladd(1*P + 1*Q)：mbedTLS 无公开
+ * ecp_add，muladd 是其公开等价物，标量 1 为公开常数。
  *
- * 标量语义与主机 OpenSSL 实现对齐：标量按整数取模 n（>=n 减 n
- * 一次足够：n > 2^255，故 2n > 2^256 > 标量）；结果无穷远
- * （标量 ≡ 0）返回 false。通用 C 路径 MULT_WINDOW=0 的 Co-Z
- * ladder 不支持边缘标量 1 / n-2 / n-1（上游头文件明示，产出
- * 全零），故在此显式处理：1→原点，n-1→取负，n-2→-(2P)。
- * 这三个标量在 SPAKE2+ 中出现概率可忽略（w0/w1/x/y 均为
- * 256 位量级均匀值），分支只泄露"标量是否等于这三个公开
- * 常数"，不构成实际侧信道；但接口正确性（含向量测试）需要它。
+ * 常量时间能做到的程度：mbedTLS ECP 非严格常时（窗口法标量
+ * 乘 + MPI 变时运算），传 esp_rng 做库内盲化（坐标随机化等）
+ * 是可做到的上限，与此前 micro-ecc 通用 C 路径（Z 盲化、
+ * uECC_CONSTANT_TIME=0）同级。标量约减的 >=n 分支被走到的
+ * 概率约 2^-32（2^256-n ≈ 2^224），只泄露该一位信息；
+ * 标量 ≡ 0 的拒绝同理。SPAKE2+ 的 w0/w1/x/y 均为近均匀
+ * 256 位值，实际侧信道面与旧实现一致。
+ *
+ * 配置：依赖 MBEDTLS_ECP_DP_SECP256R1_ENABLED（IDF Kconfig
+ * CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED，默认 y）。未启用
+ * 时下方函数 fail-closed 返回 false（组件始终编译、开关关时
+ * 零变化）；开关打开而曲线未启用则文件头 #error 拦下。
+ * 错误路径一律清零输出；mpi/point/group 的 free 自带清零。
  */
-#define P256_MAX_WORDS 16 /* WORD_SIZE>=2 时 256 位足够；见下断言 */
-
-static int uecc_rng(uint8_t *dest, unsigned size)
-{
-    esp_fill_random(dest, size);
-    return 1;
-}
-
 void ajp1_crypto_esp32_init(void)
 {
-    static bool done = false;
-    if (!done) {
-        uECC_set_rng(uecc_rng);
-        done = true;
-    }
+    /* mbedTLS/Monocypher 均无需注入 RNG（esp_fill_random 直用），
+     * 本钩子保留给 elder 胶水既有调用与将来平台初始化。 */
 }
 
-static unsigned p256_words(void)
+#if defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+
+static bool p256_load_group(mbedtls_ecp_group *grp)
 {
-    return uECC_curve_num_words(uECC_secp256r1());
+    mbedtls_ecp_group_init(grp);
+    return mbedtls_ecp_group_load(grp, MBEDTLS_ECP_DP_SECP256R1) == 0;
 }
 
-static bool point_from65(const uint8_t in[AJP1_P256_POINT_LEN],
-                         uECC_word_t *pt, unsigned words)
+static bool p256_read_point(mbedtls_ecp_group *grp,
+                            const uint8_t in[AJP1_P256_POINT_LEN],
+                            mbedtls_ecp_point *pt)
 {
     if (in[0] != 0x04)
         return false;
-    uECC_vli_bytesToNative(pt, in + 1, 32);
-    uECC_vli_bytesToNative(pt + words, in + 33, 32);
-    return uECC_valid_point(pt, uECC_secp256r1()) == 1;
+    return mbedtls_ecp_point_read_binary(grp, pt, in,
+                                         AJP1_P256_POINT_LEN) == 0 &&
+           mbedtls_ecp_check_pubkey(grp, pt) == 0 &&
+           !mbedtls_ecp_is_zero(pt);
 }
 
-static void point_to65(const uECC_word_t *pt, unsigned words,
-                       uint8_t out[AJP1_P256_POINT_LEN])
+static bool p256_write_point(mbedtls_ecp_group *grp,
+                             const mbedtls_ecp_point *pt,
+                             uint8_t out[AJP1_P256_POINT_LEN])
 {
-    out[0] = 0x04;
-    uECC_vli_nativeToBytes(out + 1, 32, pt);
-    uECC_vli_nativeToBytes(out + 33, 32, pt + words);
+    size_t olen = 0;
+    return !mbedtls_ecp_is_zero(pt) &&
+           mbedtls_ecp_point_write_binary(
+               grp, pt, MBEDTLS_ECP_PF_UNCOMPRESSED, &olen, out,
+               AJP1_P256_POINT_LEN) == 0 &&
+           olen == AJP1_P256_POINT_LEN;
 }
+
+/* point=NULL 时乘基点 G。 */
+static bool p256_mul_impl(const uint8_t scalar[32],
+                          const uint8_t *point,
+                          uint8_t point_out[AJP1_P256_POINT_LEN])
+{
+    mbedtls_ecp_group grp;
+    mbedtls_ecp_point pt;
+    mbedtls_ecp_point res;
+    mbedtls_mpi k;
+    mbedtls_ecp_point_init(&pt);
+    mbedtls_ecp_point_init(&res);
+    mbedtls_mpi_init(&k);
+    bool ok = p256_load_group(&grp) &&
+              (point == NULL || p256_read_point(&grp, point, &pt)) &&
+              mbedtls_mpi_read_binary(&k, scalar, 32) == 0;
+    if (ok && mbedtls_mpi_cmp_mpi(&k, &grp.N) >= 0)
+        ok = mbedtls_mpi_sub_mpi(&k, &k, &grp.N) == 0;
+    if (ok && mbedtls_mpi_cmp_int(&k, 0) == 0)
+        ok = false; /* 无穷远，无表示法 */
+    if (ok)
+        ok = mbedtls_ecp_mul(&grp, &res, &k,
+                             point != NULL ? &pt : &grp.G,
+                             esp_rng, NULL) == 0 &&
+             p256_write_point(&grp, &res, point_out);
+    mbedtls_mpi_free(&k);
+    mbedtls_ecp_point_free(&pt);
+    mbedtls_ecp_point_free(&res);
+    mbedtls_ecp_group_free(&grp);
+    if (!ok)
+        ajp1_memzero(point_out, AJP1_P256_POINT_LEN);
+    return ok;
+}
+
+#endif /* MBEDTLS_ECP_DP_SECP256R1_ENABLED */
 
 bool ajp1_p256_point_valid(const uint8_t point[AJP1_P256_POINT_LEN])
 {
     if (point == NULL)
         return false;
-    unsigned words = p256_words();
-    if (words == 0 || words > P256_MAX_WORDS)
-        return false;
-    uECC_word_t pt[2 * P256_MAX_WORDS];
-    return point_from65(point, pt, words);
-}
-
-static void p256_negate(uECC_word_t *pt, unsigned words)
-{
-    /* y = p - y。有效 P-256 点 y != 0（群阶为奇数，无二阶点）。 */
-    const uECC_word_t *p = uECC_curve_p(uECC_secp256r1());
-    uECC_vli_sub(pt + words, p, pt + words, (wordcount_t)words);
+#if defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+    mbedtls_ecp_group grp;
+    mbedtls_ecp_point pt;
+    mbedtls_ecp_point_init(&pt);
+    bool ok = p256_load_group(&grp) && p256_read_point(&grp, point, &pt);
+    mbedtls_ecp_point_free(&pt);
+    mbedtls_ecp_group_free(&grp);
+    return ok;
+#else
+    return false;
+#endif
 }
 
 bool ajp1_p256_mul(const uint8_t scalar[32],
@@ -437,61 +491,12 @@ bool ajp1_p256_mul(const uint8_t scalar[32],
 {
     if (scalar == NULL || point == NULL || point_out == NULL)
         return false;
-    ajp1_crypto_esp32_init();
-    unsigned words = p256_words();
-    if (words == 0 || words > P256_MAX_WORDS)
-        return false;
-    uECC_Curve curve = uECC_secp256r1();
-    uECC_word_t k[P256_MAX_WORDS];
-    uECC_word_t pt[2 * P256_MAX_WORDS];
-    uECC_word_t res[2 * P256_MAX_WORDS];
-    bool ok = false;
-
-    if (!point_from65(point, pt, words))
-        goto out;
-    uECC_vli_bytesToNative(k, scalar, 32);
-    const uECC_word_t *n = uECC_curve_n(curve);
-    if (uECC_vli_cmp(k, n, (wordcount_t)words) >= 0)
-        uECC_vli_sub(k, k, n, (wordcount_t)words);
-    if (uECC_vli_isZero(k, (wordcount_t)words))
-        goto out; /* 无穷远，无表示法 */
-
-    uECC_word_t one[P256_MAX_WORDS] = {1};
-    uECC_word_t two[P256_MAX_WORDS] = {2};
-    uECC_word_t nm1[P256_MAX_WORDS];
-    uECC_word_t nm2[P256_MAX_WORDS];
-    uECC_vli_sub(nm1, n, one, (wordcount_t)words);
-    uECC_vli_sub(nm2, n, two, (wordcount_t)words);
-
-    if (uECC_vli_equal(k, one, (wordcount_t)words)) {
-        memcpy(point_out, point, AJP1_P256_POINT_LEN);
-        ok = true;
-    } else if (uECC_vli_equal(k, nm1, (wordcount_t)words)) {
-        p256_negate(pt, words);
-        point_to65(pt, words, point_out);
-        ok = true;
-    } else if (uECC_vli_equal(k, nm2, (wordcount_t)words)) {
-        uECC_point_add(res, pt, pt, curve);
-        if (!uECC_vli_isZero(res, (wordcount_t)(2 * words))) {
-            p256_negate(res, words);
-            point_to65(res, words, point_out);
-            ok = true;
-        }
-    } else {
-        uECC_point_mult(res, pt, k, curve);
-        if (!uECC_vli_isZero(res, (wordcount_t)(2 * words)) &&
-            uECC_valid_point(res, curve) == 1) {
-            point_to65(res, words, point_out);
-            ok = true;
-        }
-    }
-out:
-    ajp1_memzero(k, sizeof(k));
-    ajp1_memzero(pt, sizeof(pt));
-    ajp1_memzero(res, sizeof(res));
-    if (!ok)
-        ajp1_memzero(point_out, AJP1_P256_POINT_LEN);
-    return ok;
+#if defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+    return p256_mul_impl(scalar, point, point_out);
+#else
+    ajp1_memzero(point_out, AJP1_P256_POINT_LEN);
+    return false;
+#endif
 }
 
 bool ajp1_p256_base_mul(const uint8_t scalar[32],
@@ -499,19 +504,12 @@ bool ajp1_p256_base_mul(const uint8_t scalar[32],
 {
     if (scalar == NULL || point_out == NULL)
         return false;
-    /* P-256 基点 G（FIPS 186-4 / SEC 2，未压缩形态）。 */
-    static const uint8_t g[AJP1_P256_POINT_LEN] = {
-        0x04,
-        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47,
-        0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
-        0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
-        0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
-        0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b,
-        0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
-        0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
-        0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-    };
-    return ajp1_p256_mul(scalar, g, point_out);
+#if defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+    return p256_mul_impl(scalar, NULL, point_out);
+#else
+    ajp1_memzero(point_out, AJP1_P256_POINT_LEN);
+    return false;
+#endif
 }
 
 bool ajp1_p256_add(const uint8_t a[AJP1_P256_POINT_LEN],
@@ -520,26 +518,35 @@ bool ajp1_p256_add(const uint8_t a[AJP1_P256_POINT_LEN],
 {
     if (a == NULL || b == NULL || point_out == NULL)
         return false;
-    unsigned words = p256_words();
-    if (words == 0 || words > P256_MAX_WORDS)
-        return false;
-    uECC_word_t pa[2 * P256_MAX_WORDS];
-    uECC_word_t pb[2 * P256_MAX_WORDS];
-    uECC_word_t res[2 * P256_MAX_WORDS];
-    bool ok = point_from65(a, pa, words) && point_from65(b, pb, words);
-    if (ok) {
-        uECC_point_add(res, pa, pb, uECC_secp256r1());
-        /* 全零 = 无穷远（P + (-P)），无表示法，返回 false。 */
-        ok = !uECC_vli_isZero(res, (wordcount_t)(2 * words));
-        if (ok)
-            point_to65(res, words, point_out);
-    }
-    ajp1_memzero(pa, sizeof(pa));
-    ajp1_memzero(pb, sizeof(pb));
-    ajp1_memzero(res, sizeof(res));
+#if defined(MBEDTLS_ECP_DP_SECP256R1_ENABLED)
+    mbedtls_ecp_group grp;
+    mbedtls_ecp_point pa;
+    mbedtls_ecp_point pb;
+    mbedtls_ecp_point res;
+    mbedtls_mpi one;
+    mbedtls_ecp_point_init(&pa);
+    mbedtls_ecp_point_init(&pb);
+    mbedtls_ecp_point_init(&res);
+    mbedtls_mpi_init(&one);
+    bool ok = p256_load_group(&grp) &&
+              p256_read_point(&grp, a, &pa) &&
+              p256_read_point(&grp, b, &pb) &&
+              mbedtls_mpi_lset(&one, 1) == 0 &&
+              mbedtls_ecp_muladd(&grp, &res, &one, &pa, &one, &pb,
+                                 esp_rng, NULL) == 0 &&
+              p256_write_point(&grp, &res, point_out);
+    mbedtls_mpi_free(&one);
+    mbedtls_ecp_point_free(&pa);
+    mbedtls_ecp_point_free(&pb);
+    mbedtls_ecp_point_free(&res);
+    mbedtls_ecp_group_free(&grp);
     if (!ok)
         ajp1_memzero(point_out, AJP1_P256_POINT_LEN);
     return ok;
+#else
+    ajp1_memzero(point_out, AJP1_P256_POINT_LEN);
+    return false;
+#endif
 }
 
 /* ---------------- 随机数 ---------------- */

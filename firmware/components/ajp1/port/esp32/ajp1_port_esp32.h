@@ -20,10 +20,9 @@ extern "C" {
 #endif
 
 /*
- * 加密平台层一次性初始化：给 micro-ecc 注入 RNG（uECC_CONSTANT_TIME=0
- * 时上游要求必须有 RNG 做 Z 盲化，否则 P-256 秘密运算 fail-closed）。
- * 幂等，可重复调用；ajp1_bridge 启动时调一次。P-256 函数内部也会
- * 懒调用本函数兜底，避免漏初始化时静默失败。
+ * 加密平台层一次性初始化钩子：mbedTLS/Monocypher 均无需注入
+ * RNG（esp_fill_random 直用），当前为空实现；保留供 ajp1_bridge
+ * 既有调用与将来平台初始化。幂等，可重复调用。
  */
 void ajp1_crypto_esp32_init(void);
 

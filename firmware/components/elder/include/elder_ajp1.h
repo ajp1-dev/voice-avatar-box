@@ -1,5 +1,5 @@
 /*
- * elder_ajp1.h —— AJP1 网关胶水对外接口（第③b期）。
+ * elder_ajp1.h —— AJP1 网关胶水对外接口（第③b期网关 + ③c MQTT 桥）。
  *
  * 开关语义：CONFIG_ELDER_AJP1_ENABLE 默认关。关时三个函数都是
  * 空实现（start/open 返回 false、close 空操作），调用方可以
@@ -7,9 +7,10 @@
  * 连调用都不存在，固件行为零变化。
  *
  * 开时：elder_ajp1_start() 初始化 NVS 存储（boot_counter 自增
- * 提交、注册表双槽加载、home_id/hub 身份）、网关与 ESP-NOW
- * 传输，并起 ajp1_bridge 任务跑收帧/tick/信标。事件出口本期
- * 先打串口日志，MQTT 桥第③c期接。
+ * 提交、注册表双槽加载、home_id/hub 身份、离线队列恢复）、
+ * 网关与 ESP-NOW 传输，并起 ajp1_bridge 任务跑收帧/tick/信标
+ * 与 MQTT 桥（独立连接，凭据取 OTA 下发的 ajp1_mqtt 段；
+ * 无凭据时桥不启动、事件入离线队列，本地网关照常）。
  */
 #ifndef ELDER_AJP1_H
 #define ELDER_AJP1_H
@@ -41,6 +42,15 @@ bool elder_ajp1_open_pair_window(const char code[4], uint32_t seconds);
 
 /* 关闭配对窗口（排队执行；未启动时为空操作）。 */
 void elder_ajp1_close_pair_window(void);
+
+/*
+ * 优雅关机最后一报：排队发 hub/status online:false（尽力发，
+ * 不等 PUBACK；后端显式 online:false 才置离线，无 LWT 时
+ * 这是主动离线的唯一信号）。重启/关机路径调用；未启动或
+ * MQTT 未连接时为空操作。注：当前固件尚无调用点（重启路径
+ * 未接），离线判定靠后端连接断开检测兜底。
+ */
+void elder_ajp1_publish_offline(void);
 
 #ifdef __cplusplus
 }

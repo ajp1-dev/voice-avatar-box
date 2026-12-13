@@ -1274,19 +1274,25 @@ static void test_gw_pair_wiring(void)
     check(fx.cap.dirty_count >= 1, "配对触发 dirty");
     uint8_t home_copy[16];
     memcpy(home_copy, fx.reg.home_id, 16);
-    /* 错码一台：失败计退避 -> audit 锁定转 gen31（locked=true） */
+    /* 错码一台（§7.4 连续失败 3 次锁定）：前 2 次只计数、
+     * 无 gen31；第 3 次锁定 -> audit 转 gen31（locked=true） */
     const uint8_t mac_bad[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x99};
     struct dev_side ds_bad;
     dev_side_init(&ds_bad, &fx, mac_bad, 0x50);
     int gen_before = fx.cap.gen_count;
-    ajp1_pair_dev_start(&ds_bad.dev, HUB_NODE, "9999", 5000);
-    pump_to_dev(&ds_bad, &delivered);
-    check(ds_bad.failed_count == 1, "错码设备收到失败");
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        ajp1_pair_dev_start(&ds_bad.dev, HUB_NODE, "9999", 5000);
+        pump_to_dev(&ds_bad, &delivered);
+        check(ds_bad.failed_count == attempt, "错码设备收到失败");
+        if (attempt < 3)
+            check(fx.cap.gen_count == gen_before,
+                  "前 2 次失败不锁定、无 gen31");
+    }
     check(fx.cap.gen_count == gen_before + 1 &&
               fx.cap.gens[gen_before].event == 31 &&
               fx.cap.gens[gen_before].locked &&
               memcmp(fx.cap.gens[gen_before].node_id, mac_bad, 6) == 0,
-          "audit 锁定转 gen_event 31");
+          "第 3 次失败 audit 锁定转 gen_event 31");
     /* 重配对同 MAC：node_id 不变，epoch+1，状态重置，home 不变 */
     rec->replay_up.established = true;
     rec->replay_up.highest = 99;

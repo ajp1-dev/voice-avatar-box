@@ -1,0 +1,118 @@
+name: firmware-build-ajp1
+
+# AJP1 网关开启形态的编译闸门（2026-12-13 第③c期）。
+#
+# 为什么单独一个工作流：
+#   ELDER_AJP1_ENABLE 默认关，firmware-build 编的是关形态 ——
+#   ajp1_bridge.c / MQTT 桥 / ota.cc 的 ajp1_mqtt 段在关形态下是空桩
+#   或被 #if 整块跳过，**永远不进 CI 编译**。esp-mqtt 字段名写错、
+#   mbedTLS P-256 配置没开这类错误只会在真机联调时爆。
+#   本工作流只在 AJP1 相关路径变动时跑，开开关编一遍并断言
+#   产物里真有网关代码（编译成功不等于编进去了，见 firmware-build
+#   2026-10-23 假绿事故注释）。
+
+on:
+  push:
+    paths:
+      - 'firmware/components/ajp1/**'
+      - 'firmware/components/elder/src/ajp1_bridge.c'
+      - 'firmware/components/elder/include/elder_ajp1.h'
+      - 'firmware/components/elder/Kconfig.projbuild'
+      - 'firmware/components/elder/src/elder_bridge.cc'
+      - '.github/workflows/firmware-build-ajp1.yml'
+  workflow_dispatch:
+
+env:
+  IDF_TARGET: esp32s3
+  PROJECT_DIR: firmware/xiaozhi
+
+jobs:
+  build-ajp1:
+    name: 编译 ESP32-S3 固件（AJP1 网关开启）
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 注入 elder + ajp1 组件到 xiaozhi 源码树
+        run: |
+          set -e
+          python3 tools/merge_to_xiaozhi.py
+          python3 tools/merge_to_xiaozhi.py --check
+          diff -rq firmware/components/elder firmware/xiaozhi/components/elder
+          diff -rq firmware/components/ajp1 firmware/xiaozhi/components/ajp1
+          echo "注入副本与源树一致"
+
+      # ⚠️ 必须在 merge 之后追加：merge 会整块重写 sdkconfig.defaults
+      # 的 elder 段，先写会被覆盖掉（2026-10-23 假绿事故形态）。
+      - name: 打开 ELDER_AJP1_ENABLE
+        run: |
+          set -e
+          echo 'CONFIG_ELDER_AJP1_ENABLE=y' >> "$PROJECT_DIR/sdkconfig.defaults"
+          grep -n 'ELDER_AJP1' "$PROJECT_DIR/sdkconfig.defaults"
+
+      - name: 准备 LVGL 9.3.0 本地副本（override_path 的源）
+        run: |
+          set -e
+          python3 tools/fetch_lvgl.py
+          grep -m1 '^version:' third_party/lvgl/idf_component.yml
+
+      - name: set-target 并断言开关生效
+        shell: bash
+        run: |
+          set -e
+          . "$IDF_PATH/export.sh"
+          cd "$PROJECT_DIR"
+          idf.py set-target "$IDF_TARGET"
+          grep -E '^CONFIG_ELDER_AJP1_ENABLE=y' sdkconfig || {
+            echo "::error::CONFIG_ELDER_AJP1_ENABLE 没进 sdkconfig —— 开关没生效，本闸门无意义"
+            exit 1
+          }
+          # P-256 曲线配置实测（第③c期去 micro-ecc 后靠 mbedTLS ecp；
+          # 此前只是 Kconfig default y 的推断，这里让 CI 给实证）
+          grep -E '^CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED=y' sdkconfig || {
+            echo "::error::secp256r1 未启用 —— 需在 sdkconfig.defaults 加 CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED=y"
+            exit 1
+          }
+          echo "开关与 secp256r1 均已生效"
+
+      - name: 编译
+        shell: bash
+        run: |
+          set -eo pipefail
+          . "$IDF_PATH/export.sh"
+          cd "$PROJECT_DIR"
+          idf.py build 2>&1 | tee build/ci-build-ajp1.log | tail -60
+
+      - name: 输出编译错误（失败时）
+        if: failure()
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          grep -nE "^FAILED:|error:|undefined reference|No such file or directory" \
+            build/ci-build-ajp1.log 2>/dev/null | head -60 || true
+
+      # 产物级断言：网关/MQTT 桥的独有字符串必须在 .bin 里，
+      # 否则是"开关开了但代码被 #if 跳过"的假绿。
+      - name: 产物自检（AJP1 网关代码确实编进固件）
+        shell: bash
+        run: |
+          set -e
+          cd "$PROJECT_DIR"
+          python3 - <<'PY'
+          import pathlib, sys
+          bins = sorted(pathlib.Path('build').rglob('xiaozhi.bin'))
+          if not bins:
+              sys.exit('找不到 build/**/xiaozhi.bin')
+          data = bins[0].read_bytes()
+          for needle, why in (
+              (b'elder.ajp1', 'AJP1 桥日志 TAG'),
+              (b'ajp1_mqtt', 'OTA ajp1_mqtt 段解析 / NVS 命名空间'),
+              (b'elder/', 'AJP1 MQTT 主题前缀'),
+          ):
+              if needle not in data:
+                  sys.exit(f'固件里检索不到 {needle!r}（{why}）⇒ 开关形态没编进去')
+          print(f'AJP1 产物自检通过：{bins[0]} {len(data)} bytes')
+          PY

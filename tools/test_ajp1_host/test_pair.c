@@ -431,53 +431,112 @@ static void test_v4(void)
 
 /* ---------------- 行为组 ---------------- */
 
+/* 一轮错码尝试（窗口须已以错码打开）：设备用 "1234"、网关
+ * 短码不同，M3 验证失败回 0x02。返回是否收到 0x02。 */
+static bool wrong_code_attempt(struct ajp1_pair_hub *hub, struct side *hs,
+                               struct ajp1_pair_dev *dev, struct side *ds,
+                               uint64_t now)
+{
+    uint8_t frame[AJP1_MTU];
+    size_t n;
+    if (!ajp1_pair_dev_start(dev, HUB_NODE, "1234", now))
+        return false;
+    n = take_last(ds, frame);
+    ajp1_pair_hub_rx(hub, frame, n, now);
+    n = take_last(hs, frame);
+    ajp1_pair_dev_rx(dev, frame, n, now);
+    n = take_last(ds, frame);
+    ajp1_pair_hub_rx(hub, frame, n, now);
+    n = take_last(hs, frame);
+    bool is_spake_fail = is_pair_error(frame, n, AJP1_PE_SPAKE_FAIL);
+    ajp1_pair_dev_rx(dev, frame, n, now);
+    return is_spake_fail;
+}
+
 static void test_wrong_code_backoff(void)
 {
     g_group = "[BEHAVIOR-错码退避]";
-    printf("[BEHAVIOR] 错码失败计退避、锁定、到期释放\n");
+    printf("[BEHAVIOR] 错码连续失败3次锁定、指数退避、到期释放\n");
     struct ajp1_pair_hub hub;
     struct ajp1_pair_dev dev;
     struct side hs, ds;
     make_hub(&hub, &hs, true);
     make_dev(&dev, &ds, DEV_MAC, true);
-    ajp1_pair_hub_open_window(&hub, "9999", 0, 300000);
 
-    uint8_t frame[AJP1_MTU];
-    size_t n;
-    /* 第 1 次错码：M3 验证失败 → 0x02 + 锁定 1 分钟 + 审计 */
-    ajp1_pair_dev_start(&dev, HUB_NODE, "1234", 0);
-    n = take_last(&ds, frame);
-    ajp1_pair_hub_rx(&hub, frame, n, 0);
-    n = take_last(&hs, frame);
-    ajp1_pair_dev_rx(&dev, frame, n, 0);
-    n = take_last(&ds, frame);
-    ajp1_pair_hub_rx(&hub, frame, n, 0);
-    n = take_last(&hs, frame);
-    check(is_pair_error(frame, n, AJP1_PE_SPAKE_FAIL),
-          "错码回 Pair_Error 0x02");
-    check(hs.audit_lock_count == 1 && hs.last_lock_ms == 60000,
-          "审计锁定事件 1 分钟");
-    check(hub.stat_fail_crypto == 1, "密码学失败计数 1");
-    ajp1_pair_dev_rx(&dev, frame, n, 0);
+    /* §7.4「连续失败 3 次锁定」：前 2 次错码只计数、不锁定、
+     * 不发审计；第 3 次首次锁定 1 分钟（§7.2 退避表首档）。 */
+    ajp1_pair_hub_open_window(&hub, "9999", 0, 300000);
+    check(wrong_code_attempt(&hub, &hs, &dev, &ds, 0),
+          "第 1 次错码回 Pair_Error 0x02");
+    check(hs.audit_lock_count == 0 && hub.stat_fail_crypto == 1,
+          "第 1 次失败不锁定、无审计");
     check(ds.failed_count == 1 && ds.last_error == AJP1_PE_SPAKE_FAIL,
           "设备 on_failed(0x02)");
+    ajp1_pair_hub_open_window(&hub, "9999", 1000, 300000);
+    check(wrong_code_attempt(&hub, &hs, &dev, &ds, 1000),
+          "第 2 次错码回 0x02");
+    check(hs.audit_lock_count == 0 && hub.stat_fail_crypto == 2,
+          "第 2 次失败仍不锁定、无审计");
+    ajp1_pair_hub_open_window(&hub, "9999", 2000, 300000);
+    check(wrong_code_attempt(&hub, &hs, &dev, &ds, 2000),
+          "第 3 次错码回 0x02");
+    check(hs.audit_lock_count == 1 && hs.last_lock_ms == 60000,
+          "第 3 次失败锁定 1 分钟 + 审计事件 31");
+    check(hub.stat_fail_crypto == 3, "密码学失败计数 3");
 
-    /* 锁定期间即使改对短码也被限流 0x05（窗口仍开，短码已改对） */
-    ajp1_pair_hub_open_window(&hub, "1234", 1000, 300000);
-    ajp1_pair_dev_start(&dev, HUB_NODE, "1234", 1000);
+    /* 锁定期间即使改对短码也被限流 0x05，且不计数（档位不
+     * 被锁定期内的尝试推进）。 */
+    ajp1_pair_hub_open_window(&hub, "1234", 3000, 300000);
+    uint8_t frame[AJP1_MTU];
+    size_t n;
+    ajp1_pair_dev_start(&dev, HUB_NODE, "1234", 3000);
     n = take_last(&ds, frame);
-    ajp1_pair_hub_rx(&hub, frame, n, 1000);
+    ajp1_pair_hub_rx(&hub, frame, n, 3000);
     n = take_last(&hs, frame);
     check(is_pair_error(frame, n, AJP1_PE_RATE_LIMITED),
           "锁定期间回 0x05");
-    ajp1_pair_dev_rx(&dev, frame, n, 1000);
+    check(hub.stat_fail_crypto == 3 && hs.audit_lock_count == 1,
+          "锁定期内尝试不计数、不重复审计");
+    ajp1_pair_dev_rx(&dev, frame, n, 3000);
 
-    /* 退避到期（61 秒后）正确短码配对成功，审计解除 */
-    check(run_handshake(&hub, &hs, &dev, &ds, "1234", 61000),
+    /* 到期后每次再失败立即进下一档：5/15/30/60 分钟，封顶
+     * 60 分钟（§7.2 第 3 条，上限 1 小时）。 */
+    static const uint32_t tiers_ms[] = {300000, 900000, 1800000,
+                                        3600000, 3600000};
+    uint64_t now = 2000 + 61000; /* 首档 1 分钟到期后 */
+    for (size_t i = 0; i < sizeof(tiers_ms) / sizeof(tiers_ms[0]); i++) {
+        ajp1_pair_hub_open_window(&hub, "9999", now, 300000);
+        check(wrong_code_attempt(&hub, &hs, &dev, &ds, now),
+              "到期后再错码回 0x02");
+        check(hs.audit_lock_count == 2 + (int)i &&
+                  hs.last_lock_ms == tiers_ms[i],
+              "退避档位递增/封顶正确");
+        now += tiers_ms[i] + 1000;
+    }
+    check(hub.stat_fail_crypto == 8, "密码学失败计数 8");
+
+    /* 退避到期后正确短码配对成功：审计解除 + 连续计数清零。 */
+    ajp1_pair_hub_open_window(&hub, "1234", now, 300000);
+    check(run_handshake(&hub, &hs, &dev, &ds, "1234", now),
           "退避到期后配对成功");
     check(hs.audit_unlock_count == 1, "审计解除事件");
     check(memcmp(hs.result.device_key, ds.result.device_key, 32) == 0,
           "双端 DeviceKey 一致");
+
+    /* 成功清零的证明：再错 1 次不锁定（计数从 1 重新起），
+     * 随后成功也不发解除审计（从未锁定）。 */
+    now += 1000;
+    ajp1_pair_hub_open_window(&hub, "9999", now, 300000);
+    check(wrong_code_attempt(&hub, &hs, &dev, &ds, now),
+          "清零后再错码回 0x02");
+    check(hs.audit_lock_count == 6, "清零后第 1 次失败不锁定");
+    now += 1000;
+    ajp1_pair_hub_open_window(&hub, "1234", now, 300000);
+    int paired_before = hs.paired_count;
+    check(run_handshake(&hub, &hs, &dev, &ds, "1234", now) &&
+              hs.paired_count == paired_before + 1,
+          "再次配对成功");
+    check(hs.audit_unlock_count == 1, "未锁定过不发解除审计");
 }
 
 static void test_level_reject(void)

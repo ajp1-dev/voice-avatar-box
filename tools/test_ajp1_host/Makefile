@@ -1,14 +1,15 @@
 # AJP1 核心层主机测试（第③a期向量/负例 + 第③b期配对/注册表/网关）。
 #
 # 核心层纯 C11 零平台依赖，主机侧加密原语用 OpenSSL 注入
-# （port/host/ajp1_crypto_openssl.c）；ESP32 侧 mbedTLS+Monocypher+
-# micro-ecc 实现在 port/esp32，接口同一份 ajp1_crypto.h。
+# （port/host/ajp1_crypto_openssl.c）；ESP32 侧 mbedTLS+Monocypher
+# 实现在 port/esp32，接口同一份 ajp1_crypto.h。
 # CI：elder-host-test.yml 的 ajp1-host-test job（含防假绿组标题断言）。
 #
-# 三个测试二进制各带 main：
+# 四个测试二进制各带 main：
 #   test_ajp1_host            ③a 向量逐字节/负例/重放回绕
 #   test_pair                 L2 SPAKE2+ 四步握手/退避/级别策略（V4/V6）
 #   test_registry_gateway     注册表/双槽/网关分发/真握手接线
+#   test_mqtt                 ③c MQTT 桥纯逻辑（翻译/队列/命令/节流）
 # cross_check.py 另行比对 C dump 与 Python 参考（verify_vectors.py）。
 
 CC ?= gcc
@@ -30,15 +31,19 @@ CORE_SRCS := $(AJP1)/src/ajp1_frame.c \
              $(AJP1)/src/ajp1_registry_ser.c \
              $(AJP1)/src/ajp1_gateway.c \
              $(AJP1)/src/ajp1_gateway_data.c \
-             $(AJP1)/src/ajp1_gateway_cmd.c
+             $(AJP1)/src/ajp1_gateway_cmd.c \
+             $(AJP1)/src/ajp1_mqtt_json.c \
+             $(AJP1)/src/ajp1_mqtt_cmd.c \
+             $(AJP1)/src/ajp1_mqtt_queue.c
 PORT_SRCS := $(AJP1)/port/host/ajp1_crypto_openssl.c
 
-TESTS := test_ajp1_host test_pair test_registry_gateway
+TESTS := test_ajp1_host test_pair test_registry_gateway test_mqtt
 
 all: $(TESTS)
 	./test_ajp1_host
 	./test_pair
 	./test_registry_gateway
+	./test_mqtt
 
 test_ajp1_host: test_ajp1_host.c $(CORE_SRCS) $(PORT_SRCS)
 	$(CC) $(PORT_CFLAGS) -o $@ $^ -lcrypto
@@ -47,6 +52,9 @@ test_pair: test_pair.c $(CORE_SRCS) $(PORT_SRCS)
 	$(CC) $(PORT_CFLAGS) -o $@ $^ -lcrypto
 
 test_registry_gateway: test_registry_gateway.c $(CORE_SRCS) $(PORT_SRCS)
+	$(CC) $(PORT_CFLAGS) -o $@ $^ -lcrypto
+
+test_mqtt: test_mqtt.c $(CORE_SRCS) $(PORT_SRCS)
 	$(CC) $(PORT_CFLAGS) -o $@ $^ -lcrypto
 
 clean:

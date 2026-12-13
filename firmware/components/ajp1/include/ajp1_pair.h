@@ -172,7 +172,8 @@ struct ajp1_pair_backoff_entry {
     bool     used;
     uint8_t  mac[6];
     uint8_t  level;
-    uint8_t  fail_count;        /* 密码学验证过的失败次数 */
+    uint8_t  fail_count;        /* 连续密码学验证失败次数（成功清零；
+                                 * 满 3 次起锁定，见 ajp1_pair_backoff.c） */
     uint64_t locked_until_ms;   /* 0 = 未锁定 */
     /* 未认证 Pair_Error 中止计数（§7.2 DoS 边界，不持久化） */
     uint8_t  unauth_aborts;

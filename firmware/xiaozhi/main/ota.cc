@@ -4,6 +4,7 @@
 #include "assets/lang_config.h"
 
 #include <cJSON.h>
+#include "sdkconfig.h"  // CONFIG_ELDER_AJP1_ENABLE（elder 组件 Kconfig.projbuild）
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_partition.h>
@@ -179,6 +180,45 @@ esp_err_t Ota::CheckVersion() {
     } else {
         ESP_LOGI(TAG, "No mqtt section found !");
     }
+
+#if CONFIG_ELDER_AJP1_ENABLE
+    // AJP1 独立 MQTT 连接凭据段（第③c期）：与语音 mqtt 段完全
+    // 分开——后端只在 ELDER_AJP1_MQTT 开且设备已绑定时下发，
+    // 存进独立 NVS 命名空间 ajp1_mqtt，AJP1 桥（elder 组件
+    // ajp1_bridge.c）只从那里取凭据，绝不覆盖语音 mqtt 命名
+    // 空间、绝不据此切语音通道（语音固定 WebSocket）。
+    // 解析用 CONFIG_ELDER_AJP1_ENABLE 守卫：开关关时本段代码
+    // 不存在，OTA 行为与接入前逐字一致（零变化）；开关开时
+    // 也只写 NVS、不启动任何连接，连接由 AJP1 桥在网关启动
+    // 时按 NVS 凭据建立。main 能看到该宏：elder 的
+    // Kconfig.projbuild 随组件拷入 xiaozhi 树后由 IDF 全局
+    // 注入 sdkconfig.h，elder_bridge.cc（编进 main）已用同一
+    // 宏守卫 elder_ajp1_start() 调用点。
+    // 注意：本文件在 xiaozhi 镜像树内，sync_xiaozhi.py 同步
+    // 上游时会覆盖——与既有 elder_time_tz_restore 等改动同
+    // 命运，同步后需核对本段是否还在（merge --check 不查此）。
+    has_ajp1_mqtt_config_ = false;
+    cJSON *ajp1_mqtt = cJSON_GetObjectItem(root, "ajp1_mqtt");
+    if (cJSON_IsObject(ajp1_mqtt)) {
+        Settings settings("ajp1_mqtt", true);
+        cJSON *item = NULL;
+        cJSON_ArrayForEach(item, ajp1_mqtt) {
+            if (cJSON_IsString(item)) {
+                if (settings.GetString(item->string) != item->valuestring) {
+                    settings.SetString(item->string, item->valuestring);
+                }
+            } else if (cJSON_IsNumber(item)) {
+                if (settings.GetInt(item->string) != item->valueint) {
+                    settings.SetInt(item->string, item->valueint);
+                }
+            }
+        }
+        has_ajp1_mqtt_config_ = true;
+        ESP_LOGI(TAG, "AJP1 mqtt section stored to NVS ajp1_mqtt");
+    } else {
+        ESP_LOGI(TAG, "No ajp1_mqtt section found (AJP1 bridge stays offline)");
+    }
+#endif  // CONFIG_ELDER_AJP1_ENABLE
 
     has_websocket_config_ = false;
     cJSON *websocket = cJSON_GetObjectItem(root, "websocket");

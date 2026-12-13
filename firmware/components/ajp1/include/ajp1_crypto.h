@@ -3,8 +3,8 @@
  *
  * 核心层只依赖本接口；平台实现注入：
  *   - 主机：port/host/ajp1_crypto_openssl.c（OpenSSL 3，向量验收）
- *   - ESP32（③b）：mbedTLS（AES-GCM/HKDF/HMAC/SHA256/X25519）
- *     + Monocypher（Ed25519）+ micro-ecc（P-256 群运算）。
+ *   - ESP32（③b）：mbedTLS（AES-GCM/HKDF/HMAC/SHA256/X25519/
+ *     P-256 群运算）+ Monocypher（Ed25519）。
  *     mbedTLS 无 Ed25519（§3.5 写明），不得在 mbedTLS 菜单里找。
  *
  * 约定：私钥/种子一律 32B 原始字节；Ed25519 公钥 32B、签名 64B；

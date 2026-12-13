@@ -207,9 +207,13 @@ menu "老人陪伴 & 提醒助手 (Elder Companion)"
 
             打开后音箱同时作 AJP1 网关：ESP-NOW 收发线级帧
             （信标/发现/L2 配对/Data/ACK/Probe）、设备注册表
-            NVS 双槽持久化、事件先打串口日志（MQTT 桥第③c期接）。
-            配对窗口经 elder_ajp1_open_pair_window() 打开
-            （串口/管理面预留，暂无 UI）。
+            NVS 双槽持久化、事件翻译入 NVS 离线队列并经独立
+            MQTT 连接上送后端（凭据取 OTA 下发的 ajp1_mqtt 段，
+            存 NVS 命名空间 ajp1_mqtt；无凭据时桥不启动、事件
+            留在离线队列，本地网关照常）。命令下行经网关发往
+            设备、回执事件 27 对账。配对窗口经
+            elder_ajp1_open_pair_window() 打开（串口/管理面
+            预留，暂无 UI）。
 
             ⚠️ 共存注意（线级规范 §14）：ESP32-S3 只有一套
             2.4GHz 射频，ESP-NOW 与 Wi-Fi 时分复用且信道跟随
@@ -221,5 +225,13 @@ menu "老人陪伴 & 提醒助手 (Elder Companion)"
             首次打开会在 NVS 命名空间 ajp1 生成 home_id、网络
             根密钥与 hub 身份并持久化；擦除 NVS 等于恢复出厂，
             已配对设备需全部重新配对。
+
+            P-256（SPAKE2+ 配对）依赖 mbedTLS 的
+            CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED（ESP-IDF
+            默认 y，本仓库 sdkconfig.defaults 未显式设置）。
+            若 sdkconfig 曾显式关闭它，打开本开关会编译报错；
+            在 sdkconfig.defaults 加一行
+            CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED=y 覆盖
+            回来即可。
 
 endmenu

@@ -1,6 +1,6 @@
 /*
  * AJP1 加密抽象的主机实现（OpenSSL 3）——仅供主机向量验收与
- * 交叉验证，ESP32 侧实现（mbedTLS+Monocypher+micro-ecc）③b 补。
+ * 交叉验证，ESP32 侧实现（mbedTLS+Monocypher）③b 补。
  */
 #include "ajp1_crypto.h"
 

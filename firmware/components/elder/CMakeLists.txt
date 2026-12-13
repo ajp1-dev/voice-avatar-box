@@ -24,9 +24,10 @@ idf_component_register(
         # C 里 include 不了。对外只暴露 elder_wifi_change.h 的纯 C 接口，
         # 供同目录的 sync.c 调用。
         "src/wifi_change.cc"
-        # AJP1 网关胶水（第③b期）。照 rtc_ds1302.c 先例无条件加入：
-        # 文件内部用 CONFIG_ELDER_AJP1_ENABLE 条件编译，关时是空实现
-        # （函数为空操作/返回 false），开时音箱作 AJP1 网关。
+        # AJP1 网关胶水（第③b期网关 + ③c MQTT 桥）。照 rtc_ds1302.c
+        # 先例无条件加入：文件内部用 CONFIG_ELDER_AJP1_ENABLE 条件
+        # 编译，关时是空实现（函数为空操作/返回 false），开时音箱
+        # 作 AJP1 网关并以独立 MQTT 连接上送事件。
         "src/ajp1_bridge.c"
     INCLUDE_DIRS "include"
     REQUIRES
@@ -61,6 +62,12 @@ idf_component_register(
     #     里的 ___idf_78__esp-wifi-connect）。
     # 用 PRIV_REQUIRES：这些头文件只在本组件内部用，不该传染给依赖 elder 的 main。
     PRIV_REQUIRES
+        # mqtt_client.h（AJP1 MQTT 桥 ajp1_bridge.c 直用 esp-mqtt；
+        # ELDER_AJP1_ENABLE 关时桥为空实现，mqtt 组件仅参与编译、
+        # 链接期 gc-sections 回收，行为零变化）
+        mqtt
+        # esp_app_format.h（hub/status 的 fw 版本，ajp1_bridge.c）
+        esp_app_format
         esp_wifi
         esp_netif
         esp_event
