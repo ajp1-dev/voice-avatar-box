@@ -532,8 +532,8 @@ bool ajp1_p256_add(const uint8_t a[AJP1_P256_POINT_LEN],
               p256_read_point(&grp, a, &pa) &&
               p256_read_point(&grp, b, &pb) &&
               mbedtls_mpi_lset(&one, 1) == 0 &&
-              mbedtls_ecp_muladd(&grp, &res, &one, &pa, &one, &pb,
-                                 esp_rng, NULL) == 0 &&
+              /* mbedTLS 3.6 的 ecp_muladd 无 rng 参数（旧版有） */
+              mbedtls_ecp_muladd(&grp, &res, &one, &pa, &one, &pb) == 0 &&
               p256_write_point(&grp, &res, point_out);
     mbedtls_mpi_free(&one);
     mbedtls_ecp_point_free(&pa);
