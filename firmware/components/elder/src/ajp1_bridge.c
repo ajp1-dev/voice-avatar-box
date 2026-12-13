@@ -215,6 +215,8 @@ static void on_registry_dirty(void *user)
 
 static bool queue_slot_persist(unsigned slot)
 {
+    if (slot >= AJP1_MQTT_QUEUE_CAP)
+        return false;
     char key[8];
     snprintf(key, sizeof(key), "mq_q%02u", slot);
     uint8_t blob[AJP1_MQTT_ENTRY_BLOB_MAX];
@@ -237,6 +239,8 @@ static bool queue_slot_persist(unsigned slot)
 
 static void queue_slot_erase(unsigned slot)
 {
+    if (slot >= AJP1_MQTT_QUEUE_CAP)
+        return;
     char key[8];
     snprintf(key, sizeof(key), "mq_q%02u", slot);
     nvs_handle_t h;
