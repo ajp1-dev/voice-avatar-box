@@ -18,6 +18,7 @@ on:
       - 'firmware/components/elder/src/ajp1_bridge.c'
       - 'firmware/components/elder/include/elder_ajp1.h'
       - 'firmware/components/elder/Kconfig.projbuild'
+      - 'firmware/components/elder/CMakeLists.txt'
       - 'firmware/components/elder/src/elder_bridge.cc'
       - '.github/workflows/firmware-build-ajp1.yml'
   workflow_dispatch:

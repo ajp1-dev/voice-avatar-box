@@ -50,7 +50,7 @@ idf_component_register(
         # （固件版本上报）在 app_format，mqtt_client.h 在 mqtt，
         # esp_event_base_t 在 esp_event。漏声明只在开形态爆
         # （firmware-build-ajp1 CI 2026-12-13 抓到）。
-        app_format
+        esp_app_format
         mqtt
         esp_event
         # AJP1 协议组件（第③b期，ajp1_bridge.c 用其头文件与符号）。
