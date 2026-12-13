@@ -6,12 +6,16 @@ on:
   push:
     paths:
       - 'firmware/components/elder/**'
+      - 'firmware/components/ajp1/**'
       - 'tools/test_elder_host/**'
+      - 'tools/test_ajp1_host/**'
       - '.github/workflows/elder-host-test.yml'
   pull_request:
     paths:
       - 'firmware/components/elder/**'
+      - 'firmware/components/ajp1/**'
       - 'tools/test_elder_host/**'
+      - 'tools/test_ajp1_host/**'
       - '.github/workflows/elder-host-test.yml'
   workflow_dispatch:
 
@@ -109,8 +113,78 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # 用真实 MySQL 再跑一遍同一套业务闭环。
-  # 必要性：SQLite 覆盖不到 pymysql 的连接/握手路径，而线上部署踩的坑正是
-  #   (2013, 'Lost connection to MySQL server during query')
-  # —— mysqld 尚未就绪时客户端直接在读握手包阶段被断开。这个 job 保证
-  # wait_for_db() 的重试逻辑对 MySQL 真的有效。
+  # AJP1 核心层主机测试（第③a期）：线级 v0.4 向量逐字节复现
+  # （V1/V2/V3/V5/V10/V13 整帧 + V4/V6 密钥派生）+ 帧/CBOR 负例 +
+  # 重放窗口与回绕判定表。核心层纯 C11，主机加密原语用 OpenSSL
+  # 注入（ubuntu-latest 自带 libssl-dev 头文件需显式安装）。
+  # Python↔C 交叉验证（cross_check.py）需要协议仓在场，不进 CI，
+  # 本地联调跑；CI 守 C 侧向量字面值。
+  ajp1-host-test:
+    name: AJP1 核心层宿主测试（向量逐字节）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 确认 C 工具链与 OpenSSL 头文件
+        run: |
+          gcc --version | head -1
+          make --version | head -1
+          test -f /usr/include/openssl/evp.h || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
+          }
+
+      - name: 编译并运行 AJP1 主机测试
+        run: make -C tools/test_ajp1_host CC=gcc
+
+      # 防假绿：组标题逐组出现 + 汇总行通过数非零、失败数为零。
+      - name: 断言各组用例都真的执行了
+        run: |
+          set -euo pipefail
+          LOG=$(mktemp)
+          make -C tools/test_ajp1_host CC=gcc > "$LOG" 2>&1 || {
+            cat "$LOG"; exit 1
+          }
+          cat "$LOG"
+          for t in \
+            "[V1] 上行 Data" \
+            "[V2] 下行 ACK" \
+            "[V3] 信标 Ed25519" \
+            "[V5] 上行 Relay" \
+            "[V10] 下行 Relay" \
+            "[V13] 回绕后首帧" \
+            "[V4] L1 配对密钥派生" \
+            "[V6] L2 SPAKE2+ 派生" \
+            "[NEG] 帧校验负例" \
+            "[CBOR] 编解码正负例" \
+            "[REPLAY] 重放窗口与回绕判定表"
+          do
+            grep -qF "$t" "$LOG" || {
+              echo "::error::用例组未执行：$t —— 新增用例可能忘了在 main() 里注册"
+              exit 1
+            }
+          done
+          SUMMARY=$(grep -E '^AJP1 host test: 通过 [0-9]+ 项，失败 [0-9]+ 项$' "$LOG" || true)
+          if [ -z "$SUMMARY" ]; then
+            echo "::error::没找到 AJP1 host test 汇总行，测试未真正运行"
+            exit 1
+          fi
+          echo "断言汇总：$SUMMARY"
+          PASSED=$(echo "$SUMMARY" | sed -E 's/.*通过 ([0-9]+) 项.*/\1/')
+          FAILED=$(echo "$SUMMARY" | sed -E 's/.*失败 ([0-9]+) 项.*/\1/')
+          if [ "$PASSED" -eq 0 ]; then
+            echo "::error::通过数为 0 —— 断言一条都没跑，拒绝假绿"
+            exit 1
+          fi
+          if [ "$FAILED" -ne 0 ]; then
+            echo "::error::失败数为 $FAILED —— AJP1 向量/判定有断言不成立"
+            exit 1
+          fi
+          {
+            echo "### AJP1 核心层宿主测试"
+            echo
+            echo '```'
+            cat "$LOG"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

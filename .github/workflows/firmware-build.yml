@@ -204,6 +204,9 @@ jobs:
       - name: APP 返回键桥接（Android 壳 / uni-app back-guard）
         run: python tools/smoke_app_back_bridge.py
 
+      - name: APP 模板卫生（uni.* 内联调用扫描）
+        run: python tools/smoke_app_template_hygiene.py
+
   build:
     name: 编译 ESP32-S3 固件
     runs-on: ubuntu-latest
