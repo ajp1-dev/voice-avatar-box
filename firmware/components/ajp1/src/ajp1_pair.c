@@ -1,24 +1,24 @@
 /*
  * AJP1 配对网关侧状态机（线级 v0.4 §7）：L2 SPAKE2+ 四步握手。
  *
- * 安全边界（§7.2 Pair_Error 四条 + DoS 边界）：
- *  - 只有密码学验证过的失败计入退避：本实现即 M3 的 AEAD
- *    打开失败或 Finished_dev 不匹配（错码必然落在这里）。
- *  - 未认证 Pair_Error 只终止当次握手：不计退避、不落盘；
- *    同一 (MAC, level) 10 分钟内因此中止超 5 次，之后对该
- *    MAC 的新 M1 延迟响应（60 秒内静默丢弃，不回错误帧、
- *    不产生锁定事件），到期正常处理。
- *  - 退避按 (MAC, level) 维度：连续失败前 2 次只计数，
- *    第 3 次起锁定并指数递增 1/5/15/30/60 分钟自动释放
- *    （§7.4「连续失败 3 次锁定」+ §7.2 第 3 条），永不
- *    永久锁；锁定期内新 M1 拒 0x05 且不计数；锁定/解除
- *    经 audit 回调（事件 31）。
- *  - 级别策略拒绝、窗口关闭、格式错误、点校验失败均不计数。
+ * 安全边界（§7.2 Pair_Error 四条 + DoS 边界）：只有密码学
+ * 验证过的失败计入退避（M3 AEAD 打开失败/Finished 不匹配，
+ * 错码落在这里）；未认证 Pair_Error 只终止当次握手、不计
+ * 退避不落盘，同 (MAC,level) 10 分钟内中止超 5 次后新 M1
+ * 延迟响应 60 秒（静默、不产生锁定事件）。退避按
+ * (MAC,level)：连续失败前 2 次只计数，第 3 次起锁定
+ * 1/5/15/30/60 分钟自动释放，永不永久锁；锁定期新 M1 拒
+ * 0x05 不计数；锁定/解除经 audit（事件 31）。级别策略、
+ * 窗口关闭、格式、点校验失败均不计数。
  *
- * 窗口语义：窗口打开期间可连续配多台设备（成功后不关窗，
- * 操作者手动关或到期）；窗口到期只拒绝新 M1，不打断已在
- * 进行的握手（握手有自己的 30 秒单步超时）；手动关窗则
- * 立即中止进行中的握手并清零短码。
+ * 窗口语义：窗内可连配多台（成功不关窗）；到期只拒新 M1，
+ * 不打断进行中握手（30 秒单步超时回收并发槽）；手动关窗
+ * 立即中止握手并清零短码与临时材料。
+ *
+ * 全局限速（ajp1_pair_ratelimit.c）：M1 廉价检查通过后、
+ * 密码学前过准入闸门（令牌桶+窗口预算+并发槽+优先道），
+ * 超限静默丢弃。同 MAC 重发 M1 不预清旧握手——未认证帧
+ * 不该能杀握手，新 M1 准入后才替换，拒准入时旧握手保留。
  */
 #include "ajp1_pair_internal.h"
 
@@ -43,6 +43,7 @@ bool ajp1_pair_hub_open_window(struct ajp1_pair_hub *hub,
     hub->code_set = true;
     hub->window_open = true;
     hub->window_deadline_ms = now_ms + window_ms;
+    pair_rl_window_open(hub); /* 单窗口握手预算重置 */
     return true;
 }
 
@@ -65,6 +66,8 @@ void ajp1_pair_hub_close_window(struct ajp1_pair_hub *hub)
 {
     if (!hub)
         return;
+    /* 立即清临时状态（短码+握手材料）；抗滥用状态保留，
+     * 关窗重开不能洗掉退避/限速记录。 */
     hub->window_open = false;
     hub->code_set = false;
     ajp1_memzero(hub->code, sizeof(hub->code));
@@ -84,7 +87,7 @@ static void hub_send_error(struct ajp1_pair_hub *hub, const uint8_t mac[6],
 static enum ajp1_err hub_rx_m1(struct ajp1_pair_hub *hub,
                                const struct ajp1_hdr *hdr,
                                const uint8_t *frame, size_t len,
-                               uint64_t now_ms)
+                               uint64_t now_ms, bool slot_busy_other)
 {
     const uint8_t *payload = frame + AJP1_HDR_LEN;
     /* M1 阶段 transcript 尚不存在：错误载荷哈希用
@@ -158,6 +161,14 @@ static enum ajp1_err hub_rx_m1(struct ajp1_pair_hub *hub,
         hub->stat_fail_other++;
         return AJP1_OK;
     }
+
+    /* 全局准入闸门：廉价检查已过，此后是昂贵密码学。
+     * 超限静默丢弃；旧握手准入后才清（重启/抢占）。 */
+    if (pair_rl_admit(hub, hdr->peer_id, now_ms, slot_busy_other) ==
+        PAIR_ADMIT_DENY)
+        return AJP1_OK;
+    if (hub->state == AJP1_PH_WAIT_M3)
+        hub_clear_handshake(hub);
 
     /* L2：pA 群成员检查。点无效是格式问题，不计退避。 */
     const uint8_t *pa = payload + 1;
@@ -237,6 +248,7 @@ static enum ajp1_err hub_rx_m1(struct ajp1_pair_hub *hub,
     memcpy(hub->dev_mac, hdr->peer_id, 6);
     hub->level = level;
     memcpy(hub->m1_hash4, hash4, 4);
+    hub->handshake_start_ms = now_ms;
     hub->deadline_ms = now_ms + AJP1_PAIR_TIMEOUT_MS;
     hub->state = AJP1_PH_WAIT_M3;
     hub->stat_started++;
@@ -378,13 +390,18 @@ enum ajp1_err ajp1_pair_hub_rx(struct ajp1_pair_hub *hub,
     uint8_t subtype = frame[AJP1_HDR_LEN];
 
     switch (subtype) {
-    case AJP1_PAIR_M1:
-        if (hub->state == AJP1_PH_WAIT_M3) {
-            if (memcmp(hdr.peer_id, hub->dev_mac, 6) != 0)
-                return AJP1_OK; /* 忙于另一台：静默忽略，对方重试 */
-            hub_clear_handshake(hub); /* 同 MAC 重发 M1：重开握手 */
+    case AJP1_PAIR_M1: {
+        /* 并发上限 1：异 MAC 占槽时未获优先资格者廉价检查
+         * 前静默丢弃并记录重试；获资格者进 hub_rx_m1。 */
+        bool busy_other = hub->state == AJP1_PH_WAIT_M3 &&
+                          memcmp(hdr.peer_id, hub->dev_mac, 6) != 0;
+        if (busy_other &&
+            !pair_rl_qualified(hub, hdr.peer_id, now_ms)) {
+            (void)pair_rl_admit(hub, hdr.peer_id, now_ms, true);
+            return AJP1_OK;
         }
-        return hub_rx_m1(hub, &hdr, frame, len, now_ms);
+        return hub_rx_m1(hub, &hdr, frame, len, now_ms, busy_other);
+    }
     case AJP1_PAIR_FINISH_DEV:
         if (hub->state != AJP1_PH_WAIT_M3 ||
             memcmp(hdr.peer_id, hub->dev_mac, 6) != 0)
@@ -397,9 +414,12 @@ enum ajp1_err ajp1_pair_hub_rx(struct ajp1_pair_hub *hub,
         return hub_rx_m3(hub, frame, len, now_ms);
     case AJP1_PAIR_ERROR:
         /* 未认证 Pair_Error：只终止其对应的当次握手，不计
-         * 退避、不审计；仅累计 DoS 延迟计数（§7.2）。 */
+         * 退避、不审计；仅累计 DoS 延迟计数（§7.2）。全局
+         * 中止速率超限时忽略该帧、握手继续（防洪泛杀合法
+         * 握手，见 ajp1_pair_ratelimit.c）。 */
         if (hub->state == AJP1_PH_WAIT_M3 &&
-            memcmp(hdr.peer_id, hub->dev_mac, 6) == 0) {
+            memcmp(hdr.peer_id, hub->dev_mac, 6) == 0 &&
+            pair_rl_abort_admit(hub, now_ms)) {
             uint8_t mac[6], level = hub->level;
             memcpy(mac, hub->dev_mac, 6);
             hub_clear_handshake(hub);

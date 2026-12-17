@@ -244,7 +244,7 @@ struct ajp1_mqtt_cmd_out {
  *                  {node_id,key_epoch,boot,seq} 对象两种形态
  *                  （后端只校验存在性、形态未定版，两收）
  *   68 device_query 无 data
- *   69 rekey       网关本期拒绝 0x45 -> REJECT（error=0x06）
+ *   69 rekey       无 data，网关状态机发起 0x45（§8.6）
  *   70 switch_set  {state 必填 0/1}
  * 未知命令号 -> REJECT（error=0x0C 格式错误）。
  * now_unix=0 表示时钟不可信：不判过期，ttl 取默认 120 秒。
@@ -378,6 +378,66 @@ void ajp1_mqtt_pacer_mark_sent(struct ajp1_mqtt_pacer *p,
 /* 距下一次许可的毫秒数（已可发返回 0），供任务算等待超时。 */
 uint32_t ajp1_mqtt_pacer_wait_ms(const struct ajp1_mqtt_pacer *p,
                                  uint64_t now_ms);
+
+/* ---------------- 连接安全决策（强制 TLS） ---------------- */
+
+/*
+ * AJP1 连接是否 TLS 由 OTA ajp1_mqtt 段的显式 tls 标志决定，
+ * **不由端口推断**（旧实现按 8883 推断：非 8883 的 TLS 口会被
+ * 当明文、明文口配成 8883 会被当 TLS，两头都错）。决策纯逻辑
+ * 在此，平台层（elder ajp1_bridge.c）只负责读 NVS、按决策
+ * 配置 esp-mqtt、把拒绝原因打进日志：
+ *
+ *   tls 标志 = 1        -> TLS 连接（任意端口），cert bundle
+ *                          校验证书链+主机名；TLS 失败只退避
+ *                          重连，**绝不自动降级明文**（降级
+ *                          开关在本层不存在，平台层也不许加）。
+ *   tls 标志 = 0 / 缺失 -> 默认拒绝连接（安全默认：旧 NVS 无
+ *                          标志、旧后端不下发标志，都按拒绝
+ *                          明文处理）；仅编译期
+ *                          CONFIG_ELDER_AJP1_MQTT_ALLOW_PLAINTEXT
+ *                          （默认关）打开时才允许明文。
+ *   tls 标志为其它值    -> 拒绝（畸形配置 fail-closed，不猜）。
+ *
+ * OTA 段里即使出现关闭证书校验的字段（verify/insecure 等），
+ * 也一律忽略：insecure_requested 字段只为把「忽略」写成可测
+ * 的行为而存在，决策函数不读它。校验策略是编译期决定，
+ * 不接受服务端下发降级——服务端被攻破时不能顺带关掉校验。
+ */
+enum ajp1_mqtt_conn_decision {
+    AJP1_MQTT_CONN_TLS = 0,        /* TLS 连接（校验恒开） */
+    AJP1_MQTT_CONN_PLAINTEXT,      /* 明文连接（仅编译期放行时） */
+    AJP1_MQTT_CONN_REFUSE_PLAINTEXT, /* 明文未放行：拒绝 */
+    AJP1_MQTT_CONN_REFUSE_INVALID,   /* host/port/tls 标志畸形：拒绝 */
+};
+
+/* tls 标志三态：NVS 无键 = MISSING（旧固件/旧后端存量），
+ * OTA 段 tls=false 存 0、tls=true 存 1。 */
+#define AJP1_MQTT_TLS_MISSING (-1)
+#define AJP1_MQTT_TLS_FALSE   0
+#define AJP1_MQTT_TLS_TRUE    1
+
+struct ajp1_mqtt_conn_in {
+    const char *host;         /* 可为 NULL/空串（畸形） */
+    int port;                 /* 1-65535 之外为畸形 */
+    int tls_flag;             /* 上面三态，其它值为畸形 */
+    bool allow_plaintext;     /* 编译期放行开关的取值 */
+    bool insecure_requested;  /* OTA 段要求关校验：恒忽略 */
+};
+
+enum ajp1_mqtt_conn_decision ajp1_mqtt_conn_decide(
+    const struct ajp1_mqtt_conn_in *in);
+
+/*
+ * 解析旧格式 endpoint "host:port"（新段 host/port 字段缺失时
+ * 的兜底；tls 标志仍单独决定 TLS，endpoint 本身不携带安全
+ * 语义）。host 写入 host_out（含 NUL），port 写入 *port_out。
+ * 形态非法（无冒号/空 host/端口非纯数字/越界/缓冲不足）
+ * 返回 false，输出不保证。IPv6 字面量不支持（后端下发的是
+ * 域名或 IPv4；证书 SAN 校验也要求域名）。
+ */
+bool ajp1_mqtt_parse_endpoint(const char *endpoint, char *host_out,
+                              size_t host_cap, int *port_out);
 
 #ifdef __cplusplus
 }

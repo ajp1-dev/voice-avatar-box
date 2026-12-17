@@ -24,12 +24,21 @@
 #define ROLLBACK_GEN32_INTERVAL_MS  (60u * 60u * 1000u)
 #define NEVER_MS UINT64_MAX
 
-static bool mac_usable(const uint8_t mac[6])
+/* 下行路由学习（§11.3）：内层帧认证成功（AEAD+重放窗口
+ * 已过）才动路由——重放的旧内层帧在窗口处被拒，不会把
+ * 路由劫持到攻击者选的中继。直连听到清除路由。 */
+static void route_update(struct ajp1_device_record *rec,
+                         const uint8_t *via_relay_node)
 {
-    static const uint8_t zero[6] = {0};
-    static const uint8_t ff[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-    return memcmp(mac, zero, 6) != 0 && memcmp(mac, ff, 6) != 0;
+    if (via_relay_node) {
+        rec->route_valid = true;
+        memcpy(rec->route_relay_node, via_relay_node, 6);
+    } else {
+        rec->route_valid = false;
+        memset(rec->route_relay_node, 0, 6);
+    }
 }
+
 
 /* 0x08 路径（§4.1 boot 回滚触发性恢复）：定向通知 ACK REJECTED
  * 0x08 限流 1 条/5 分钟/设备，事件 32 限流 1 条/小时/设备带
@@ -37,7 +46,9 @@ static bool mac_usable(const uint8_t mac[6])
 static void gw_rollback_path(struct ajp1_gateway *gw,
                              struct ajp1_device_record *rec,
                              const struct ajp1_hdr *hdr,
-                             const uint8_t src_mac[6], uint64_t now_ms)
+                             const uint8_t src_mac[6],
+                             const uint8_t *via_relay_node,
+                             uint64_t now_ms)
 {
     gw->stat.rx_rollback++;
     /* 找/建限流槽 */
@@ -64,10 +75,11 @@ static void gw_rollback_path(struct ajp1_gateway *gw,
     if (last_notify == NEVER_MS ||
         (now_ms >= last_notify &&
          now_ms - last_notify >= ROLLBACK_NOTIFY_INTERVAL_MS)) {
-        const uint8_t *dest = mac_usable(src_mac) ? src_mac : rec->mac;
-        if (ajp1_gw_send_ack(gw, rec, dest, hdr->seq, hdr->boot,
-                             ACK_REJECTED, ERR_BOOT_ROLLBACK, 0,
-                             (uint8_t)AJP1_FLAGS_LEVEL(hdr->flags))) {
+        const uint8_t *dest = ajp1_gw_mac_usable(src_mac) ? src_mac : rec->mac;
+        if (ajp1_gw_send_ack(gw, rec, dest, via_relay_node, hdr->seq,
+                             hdr->boot, ACK_REJECTED, ERR_BOOT_ROLLBACK, 0,
+                             (uint8_t)AJP1_FLAGS_LEVEL(hdr->flags),
+                             now_ms, false)) {
             gw->rollback_limit[slot].last_notify_ms = now_ms;
             gw->stat.tx_notify08++;
         }
@@ -85,15 +97,22 @@ static void gw_rollback_path(struct ajp1_gateway *gw,
 }
 
 /*
- * Data/Probe 公共认证段：查表 -> AEAD -> boot 判定 -> 重放窗口。
- * 成功返回记录并填明文；失败已计数（含 0x08 路径）返回 NULL。
- * 注意：基线/窗口在 CBOR 校验前推进（顺序写死，坏 CBOR 帧同样
- * 消耗重放槽位），调用方在处理完后统一 ajp1_gw_dirty。
+ * Data/Probe 公共认证段：查表 -> 多 epoch 试解 -> boot 判定 ->
+ * 重放窗口。试解顺序（§8.6 第 6 条）：待换钥期间新 epoch_new
+ * -> 当前（旧）epoch -> 更旧保留 epoch；确认后当前 -> 旧保留。
+ * 成功返回记录并填明文/命中 epoch/命中类别；失败已计数
+ * （含 0x08 路径）返回 NULL。基线/窗口在 CBOR 校验前推进
+ * （顺序写死，坏 CBOR 帧同样消耗重放槽位），调用方处理完
+ * 后统一 ajp1_gw_dirty；0x45 回复落盘失败时由 pre_auth
+ * 快照回滚窗口标记（见 ajp1_gateway_rekey.c）。
  */
+enum gw_epoch_kind { GW_EPOCH_CUR, GW_EPOCH_PEND, GW_EPOCH_OLD };
+
 static struct ajp1_device_record *gw_authenticate(
     struct ajp1_gateway *gw, const uint8_t *frame, size_t len,
     const struct ajp1_hdr *hdr, const uint8_t src_mac[6],
-    uint64_t now_ms, uint8_t *pt_out)
+    const uint8_t *via_relay_node, uint64_t now_ms, uint8_t *pt_out,
+    uint16_t *epoch_out, enum gw_epoch_kind *kind_out)
 {
     struct ajp1_device_record *rec =
         ajp1_registry_find(gw->registry, hdr->peer_id);
@@ -106,173 +125,164 @@ static struct ajp1_device_record *gw_authenticate(
      * 窗口内直接丢弃（合法回滚设备下一帧仍可触发，通知限流另算）。 */
     if (rec->baseline_up.established &&
         hdr->boot < rec->baseline_up.last_boot &&
-        !(hdr->flags & AJP1_FL_WRAP)) {
-        for (size_t i = 0; i < AJP1_REGISTRY_MAX_DEVICES; i++) {
-            if (gw->rollback_limit[i].used &&
-                memcmp(gw->rollback_limit[i].node_id, rec->node_id, 6) == 0) {
-                if (gw->rollback_limit[i].last_trial_ms != NEVER_MS &&
-                    now_ms - gw->rollback_limit[i].last_trial_ms < 10000u) {
-                    gw->stat.rx_rollback++;
-                    return NULL;
-                }
-                gw->rollback_limit[i].last_trial_ms = now_ms;
-                break;
+        !(hdr->flags & AJP1_FL_WRAP) &&
+        !ajp1_gw_trial_allowed(gw, rec->node_id, now_ms)) {
+        gw->stat.rx_rollback++;
+        return NULL;
+    }
+    struct {
+        uint16_t epoch;
+        enum gw_epoch_kind kind;
+        struct ajp1_replay_window *replay;
+        struct ajp1_boot_baseline *baseline;
+    } cand[3];
+    size_t ncand = 0;
+    if (rec->rekey.pending) {
+        cand[ncand].epoch = rec->rekey.epoch_new;
+        cand[ncand].kind = GW_EPOCH_PEND;
+        cand[ncand].replay = &rec->rekey.pend_replay_up;
+        cand[ncand].baseline = &rec->rekey.pend_baseline_up;
+        ncand++;
+    }
+    cand[ncand].epoch = rec->key_epoch;
+    cand[ncand].kind = GW_EPOCH_CUR;
+    cand[ncand].replay = &rec->replay_up;
+    cand[ncand].baseline = &rec->baseline_up;
+    ncand++;
+    if (rec->old_epoch_retained) {
+        cand[ncand].epoch = rec->old_epoch;
+        cand[ncand].kind = GW_EPOCH_OLD;
+        cand[ncand].replay = &rec->old_replay_up;
+        cand[ncand].baseline = &rec->old_baseline_up;
+        ncand++;
+    }
+    for (size_t i = 0; i < ncand; i++) {
+        struct ajp1_session_ctx ctx;
+        ajp1_gw_session_ctx_epoch(gw, rec, cand[i].epoch, &ctx);
+        uint8_t key[AJP1_AES_KEY_LEN];
+        bool key_ok = ajp1_session_key(&ctx, AJP1_DIR_UP, hdr->boot,
+                                       key);
+        ajp1_memzero(&ctx, sizeof(ctx));
+        struct ajp1_hdr opened;
+        enum ajp1_err e = key_ok
+            ? ajp1_frame_open(key, frame, len, pt_out,
+                              AJP1_MAX_PAYLOAD, &opened)
+            : AJP1_ERR_CRYPTO;
+        ajp1_memzero(key, sizeof(key));
+        if (e != AJP1_OK)
+            continue; /* 试下一把钥（§8.6 第 6 条顺序） */
+        /* 已认证：链路 MAC 以本帧源为准（BLE 地址轮换不影响身份） */
+        if (ajp1_gw_mac_usable(src_mac))
+            memcpy(rec->mac, src_mac, 6);
+        if (cand[i].kind == GW_EPOCH_OLD) {
+            /* 保留旧 epoch 不得触发回绕重建（§4.1）：boot 只
+             * 前进更新基线/重置窗口，倒退一律拒绝不通知。 */
+            if (cand[i].baseline->established &&
+                hdr->boot < cand[i].baseline->last_boot) {
+                gw->stat.rx_rollback++;
+                ajp1_gw_dirty(gw);
+                return NULL;
             }
+            if (!cand[i].baseline->established) {
+                cand[i].baseline->established = true;
+                cand[i].baseline->guard_boot = hdr->boot;
+                cand[i].baseline->wrapped = false;
+            }
+            cand[i].baseline->last_boot = hdr->boot;
+        } else {
+            enum ajp1_boot_verdict verdict = ajp1_boot_judge(
+                cand[i].baseline, true, hdr->boot,
+                (hdr->flags & AJP1_FL_WRAP) != 0);
+            if (verdict == AJP1_BOOT_ROLLBACK ||
+                verdict == AJP1_BOOT_SECOND_WRAP ||
+                verdict == AJP1_BOOT_POST_WRAP_HIGH) {
+                if (cand[i].kind == GW_EPOCH_CUR)
+                    gw_rollback_path(gw, rec, hdr, src_mac,
+                                     via_relay_node, now_ms);
+                else
+                    gw->stat.rx_rollback++; /* pend 回滚不发通知，
+                                               避免错 epoch 定向帧 */
+                return NULL;
+            }
+            ajp1_boot_baseline_apply(cand[i].baseline, verdict,
+                                     hdr->boot);
+            if (verdict == AJP1_BOOT_WRAP_REBUILD)
+                ajp1_replay_reset(cand[i].replay, hdr->boot);
         }
+        if (!cand[i].replay->established ||
+            cand[i].replay->boot != hdr->boot)
+            ajp1_replay_reset(cand[i].replay, hdr->boot);
+        enum ajp1_replay_verdict rv = ajp1_replay_check_and_mark(
+            cand[i].replay, hdr->boot, hdr->seq);
+        if (rv != AJP1_REPLAY_ACCEPT) {
+            gw->stat.rx_replay++; /* 重复/超窗幂等丢弃 */
+            ajp1_gw_dirty(gw);    /* 基线可能已推进 */
+            return NULL;
+        }
+        rec->last_seen_ms = now_ms;
+        rec->online = true;
+        *epoch_out = cand[i].epoch;
+        *kind_out = cand[i].kind;
+        return rec;
     }
-    struct ajp1_session_ctx ctx;
-    ajp1_gw_session_ctx(gw, rec, &ctx);
-    uint8_t key[AJP1_AES_KEY_LEN];
-    bool key_ok = ajp1_session_key(&ctx, AJP1_DIR_UP, hdr->boot, key);
-    ajp1_memzero(&ctx, sizeof(ctx));
-    struct ajp1_hdr opened;
-    enum ajp1_err e = key_ok ? ajp1_frame_open(key, frame, len, pt_out,
-                                               AJP1_MAX_PAYLOAD, &opened)
-                             : AJP1_ERR_CRYPTO;
-    ajp1_memzero(key, sizeof(key));
-    if (e != AJP1_OK) {
-        gw->stat.rx_aead_fail++;
-        return NULL;
-    }
-    /* 已认证：链路 MAC 以本帧源为准（BLE 地址轮换不影响身份） */
-    if (mac_usable(src_mac))
-        memcpy(rec->mac, src_mac, 6);
-    enum ajp1_boot_verdict verdict = ajp1_boot_judge(
-        &rec->baseline_up, true, hdr->boot,
-        (hdr->flags & AJP1_FL_WRAP) != 0);
-    if (verdict == AJP1_BOOT_ROLLBACK ||
-        verdict == AJP1_BOOT_SECOND_WRAP ||
-        verdict == AJP1_BOOT_POST_WRAP_HIGH) {
-        gw_rollback_path(gw, rec, hdr, src_mac, now_ms);
-        return NULL;
-    }
-    ajp1_boot_baseline_apply(&rec->baseline_up, verdict, hdr->boot);
-    if (verdict == AJP1_BOOT_WRAP_REBUILD ||
-        !rec->replay_up.established ||
-        rec->replay_up.boot != hdr->boot)
-        ajp1_replay_reset(&rec->replay_up, hdr->boot);
-    enum ajp1_replay_verdict rv =
-        ajp1_replay_check_and_mark(&rec->replay_up, hdr->boot, hdr->seq);
-    if (rv != AJP1_REPLAY_ACCEPT) {
-        gw->stat.rx_replay++; /* 重复/超窗幂等丢弃 */
-        ajp1_gw_dirty(gw);    /* 基线可能已推进 */
-        return NULL;
-    }
-    rec->last_seen_ms = now_ms;
-    rec->online = true;
-    return rec;
-}
-
-/* ---------------- CBOR 校验辅助 ---------------- */
-
-/* cap map（§6/§8.3）：{0:ble,1:battery,2:relay,3:local_alarm,
- * 4:schema_version}，键可缺省（保留原值），类型错返回 false。 */
-static bool parse_cap_map(const struct ajp1_cbor_node *nodes, long map_idx,
-                          struct ajp1_caps *caps)
-{
-    if (map_idx < 0 || nodes[map_idx].type != AJP1_CBOR_MAP)
-        return false;
-    static const struct { int64_t key; size_t off; } bool_keys[4] = {
-        {0, offsetof(struct ajp1_caps, ble)},
-        {1, offsetof(struct ajp1_caps, battery)},
-        {2, offsetof(struct ajp1_caps, relay)},
-        {3, offsetof(struct ajp1_caps, local_alarm)},
-    };
-    for (int i = 0; i < 4; i++) {
-        long v = ajp1_cbor_map_get(nodes, (size_t)map_idx, bool_keys[i].key);
-        if (v < 0)
-            continue;
-        if (nodes[v].type != AJP1_CBOR_BOOL)
-            return false;
-        *(bool *)((uint8_t *)caps + bool_keys[i].off) = nodes[v].i != 0;
-    }
-    long schema = ajp1_cbor_map_get(nodes, (size_t)map_idx, 4);
-    if (schema >= 0) {
-        if (nodes[schema].type != AJP1_CBOR_UINT || nodes[schema].i > 255)
-            return false;
-        caps->schema_version = (uint8_t)nodes[schema].i;
-    }
-    return true;
-}
-
-static bool node_uint(const struct ajp1_cbor_node *nodes, long idx,
-                      int64_t max, int64_t *out)
-{
-    if (idx < 0 || nodes[idx].type != AJP1_CBOR_UINT ||
-        nodes[idx].i > max)
-        return false;
-    *out = nodes[idx].i;
-    return true;
-}
-
-/* §8.3 每事件必填 data 键位掩码（键号 <32）。 */
-static uint32_t required_data_mask(uint8_t event)
-{
-    /* 键号：0 room 1 conf 3 slot 4 mode 5 temperature 6 humidity
-     * 7 value 8 alarm 10 state 11 bri 13 planned_time 14 tz_offset
-     * 17 bat 20 correlation 21 status 24 event_id 25 cancel_reason */
-    switch (event) {
-    case 0: case 1: case 4: case 12: case 13: case 23:
-        return 1u << 0;                              /* room */
-    case 2: case 3:
-        return (1u << 0) | (1u << 1);                /* room, conf */
-    case 5: case 6: case 7:
-        return 1u << 10;                             /* state */
-    case 8:
-        return (1u << 0) | (1u << 5);                /* room, temp */
-    case 9:
-        return (1u << 0) | (1u << 6);                /* room, humidity */
-    case 10: case 11:
-        return (1u << 0) | (1u << 7) | (1u << 8);    /* room,value,alarm */
-    case 14: case 16: case 17: case 20: case 21:
-        return 1u << 3;                              /* slot */
-    case 15:
-        return (1u << 3) | (1u << 13) | (1u << 14);  /* missed（网关生成） */
-    case 19:
-        return (1u << 24) | (1u << 25);              /* cancel */
-    case 22:
-        return 1u << 17;                             /* bat */
-    case 27:
-        return (1u << 20) | (1u << 21);              /* command_result */
-    case 28:
-        return (1u << 3) | (1u << 4);                /* slot, mode */
-    case 29:
-        return 1u << 11;                             /* bri */
-    default: /* 18 sos / 24 online / 25 offline / 26 heartbeat */
-        return 0;
-    }
+    gw->stat.rx_aead_fail++; /* 两/三把钥都解不开（§4.3 丢弃计数） */
+    return NULL;
 }
 
 /* ---------------- Data 上行 ---------------- */
 
 void ajp1_gw_rx_data(struct ajp1_gateway *gw, const uint8_t *frame,
                        size_t len, const struct ajp1_hdr *hdr,
-                       const uint8_t src_mac[6], uint64_t now_ms)
+                       const uint8_t src_mac[6],
+                       const uint8_t *via_relay_node, uint64_t now_ms)
 {
     uint8_t pt[AJP1_MAX_PAYLOAD];
-    struct ajp1_device_record *rec =
-        gw_authenticate(gw, frame, len, hdr, src_mac, now_ms, pt);
-    if (!rec)
+    /* 认证前快照：0x45 回复落盘失败时回滚窗口标记 */
+    struct ajp1_device_record pre_auth;
+    struct ajp1_device_record *known =
+        ajp1_registry_find(gw->registry, hdr->peer_id);
+    memset(&pre_auth, 0, sizeof(pre_auth));
+    if (known)
+        pre_auth = *known;
+    uint16_t frame_epoch = 0;
+    enum gw_epoch_kind kind = GW_EPOCH_CUR;
+    struct ajp1_device_record *rec = gw_authenticate(
+        gw, frame, len, hdr, src_mac, via_relay_node, now_ms, pt,
+        &frame_epoch, &kind);
+    if (!rec) {
+        ajp1_memzero(&pre_auth, sizeof(pre_auth));
         return;
+    }
+    route_update(rec, via_relay_node);
     /* 此后无论 CBOR 好坏，基线/窗口已推进，处理完统一 dirty。 */
     struct ajp1_cbor_node nodes[96];
     size_t used = 0;
     int64_t dev_type, event, level;
     bool ok = ajp1_cbor_decode(pt, hdr->len, nodes, 96, &used) == AJP1_OK &&
               nodes[0].type == AJP1_CBOR_MAP &&
-              node_uint(nodes, ajp1_cbor_map_get(nodes, 0, 0), 6, &dev_type) &&
-              node_uint(nodes, ajp1_cbor_map_get(nodes, 0, 1), 0xFF, &event) &&
-              node_uint(nodes, ajp1_cbor_map_get(nodes, 0, 3), 3, &level);
-    /* 事件枚举：设备上报 0-29；命令区 0x40-0x46 上行一律丢弃
-     * （含 0x45 Rekey 回复，本期未接状态机）；30-32 网关生成
-     * 不上空口。level 必须与 flags 一致（§8.1）。 */
-    if (ok && (event > 29 || level != AJP1_FLAGS_LEVEL(hdr->flags)))
+              ajp1_gw_node_uint(nodes, ajp1_cbor_map_get(nodes, 0, 0), 6, &dev_type) &&
+              ajp1_gw_node_uint(nodes, ajp1_cbor_map_get(nodes, 0, 1), 0xFF, &event) &&
+              ajp1_gw_node_uint(nodes, ajp1_cbor_map_get(nodes, 0, 3), 3, &level);
+    /* 事件枚举：设备上报 0-29；命令区上行仅 0x45 Rekey 回复
+     * 合法（§8.2 双向控制事件），其余 0x40-0x46 与 30-32
+     * 网关生成事件不上空口。level 必须与 flags 一致（§8.1）。 */
+    if (ok && ((event > 29 && event != AJP1_CMD_REKEY) ||
+               level != AJP1_FLAGS_LEVEL(hdr->flags)))
         ok = false;
+    if (ok && event == AJP1_CMD_REKEY) {
+        ajp1_gw_rekey_rx_reply(gw, rec, &pre_auth, frame_epoch, hdr,
+                               pt, hdr->len, src_mac, via_relay_node,
+                               now_ms);
+        ajp1_memzero(&pre_auth, sizeof(pre_auth));
+        ajp1_gw_dirty(gw);
+        return;
+    }
+    ajp1_memzero(&pre_auth, sizeof(pre_auth));
     long data_idx = ok ? ajp1_cbor_map_get(nodes, 0, 2) : -1;
     if (ok && data_idx >= 0 && nodes[data_idx].type != AJP1_CBOR_MAP)
         ok = false;
     if (ok) {
-        uint32_t need = required_data_mask((uint8_t)event);
+        uint32_t need = ajp1_gw_required_data_mask((uint8_t)event);
         for (int k = 0; k < 32 && need; k++) {
             if (!(need & (1u << k)))
                 continue;
@@ -284,7 +294,7 @@ void ajp1_gw_rx_data(struct ajp1_gateway *gw, const uint8_t *frame,
     /* cap map 更新记录能力（类型错整包丢弃） */
     long cap_idx = ok ? ajp1_cbor_map_get(nodes, 0, 4) : -1;
     struct ajp1_caps caps = rec->caps;
-    if (ok && cap_idx >= 0 && !parse_cap_map(nodes, cap_idx, &caps))
+    if (ok && cap_idx >= 0 && !ajp1_gw_parse_cap_map(nodes, cap_idx, &caps))
         ok = false;
     /* command_result 字段类型（对账必需，§8.3 键 20/21/22） */
     const uint8_t *correlation = NULL;
@@ -294,8 +304,8 @@ void ajp1_gw_rx_data(struct ajp1_gateway *gw, const uint8_t *frame,
         long s = ajp1_cbor_map_get(nodes, (size_t)data_idx, 21);
         long e = ajp1_cbor_map_get(nodes, (size_t)data_idx, 22);
         if (nodes[c].type != AJP1_CBOR_BYTES || nodes[c].len != 6 ||
-            !node_uint(nodes, s, 1, &cmd_status) ||
-            (e >= 0 && !node_uint(nodes, e, 0xFF, &cmd_error)))
+            !ajp1_gw_node_uint(nodes, s, 1, &cmd_status) ||
+            (e >= 0 && !ajp1_gw_node_uint(nodes, e, 0xFF, &cmd_error)))
             ok = false;
         else
             correlation = nodes[c].bytes;
@@ -303,7 +313,15 @@ void ajp1_gw_rx_data(struct ajp1_gateway *gw, const uint8_t *frame,
     if (!ok) {
         gw->stat.rx_bad_cbor++;
         ajp1_gw_dirty(gw);
+        ajp1_gw_rekey_maybe_trigger(gw, rec, now_ms);
         return;
+    }
+    /* 确认后首条新 epoch 业务帧：旧 epoch 保留窗口关闭 */
+    if (kind == GW_EPOCH_CUR && rec->old_epoch_retained &&
+        !rec->rekey.pending) {
+        rec->old_epoch_retained = false;
+        ajp1_memzero(rec->last_rekey_nonce,
+                     sizeof(rec->last_rekey_nonce));
     }
     rec->caps = caps;
     rec->device_type = (uint8_t)dev_type;
@@ -318,8 +336,8 @@ void ajp1_gw_rx_data(struct ajp1_gateway *gw, const uint8_t *frame,
     ev.seq = hdr->seq;
     /* event_id 14B = node||epoch||boot||seq（§12） */
     memcpy(ev.event_id, rec->node_id, 6);
-    ev.event_id[6] = (uint8_t)(rec->key_epoch >> 8);
-    ev.event_id[7] = (uint8_t)rec->key_epoch;
+    ev.event_id[6] = (uint8_t)(frame_epoch >> 8);
+    ev.event_id[7] = (uint8_t)frame_epoch;
     ev.event_id[8] = (uint8_t)(hdr->boot >> 8);
     ev.event_id[9] = (uint8_t)hdr->boot;
     ev.event_id[10] = (uint8_t)(hdr->seq >> 24);
@@ -354,78 +372,51 @@ void ajp1_gw_rx_data(struct ajp1_gateway *gw, const uint8_t *frame,
     }
 
     if (hdr->flags & AJP1_FL_ACK_REQ) {
-        const uint8_t *dest = mac_usable(src_mac) ? src_mac : rec->mac;
-        (void)ajp1_gw_send_ack(gw, rec, dest, hdr->seq, hdr->boot,
+        const uint8_t *dest = ajp1_gw_mac_usable(src_mac) ? src_mac : rec->mac;
+        (void)ajp1_gw_send_ack(gw, rec, dest, via_relay_node, hdr->seq,
+                               hdr->boot,
                                stored ? ACK_STORED : ACK_RECEIVED, 0, 0,
-                               (uint8_t)level);
+                               (uint8_t)level, now_ms, true);
     }
     ajp1_gw_dirty(gw);
+    /* 预防性触发在 ACK 之后（请求帧不抢占本帧确认顺序） */
+    ajp1_gw_rekey_maybe_trigger(gw, rec, now_ms);
 }
 
 /* ---------------- Probe（§10） ---------------- */
 
 void ajp1_gw_rx_probe(struct ajp1_gateway *gw, const uint8_t *frame,
                         size_t len, const struct ajp1_hdr *hdr,
-                        const uint8_t src_mac[6], uint64_t now_ms)
+                        const uint8_t src_mac[6],
+                        const uint8_t *via_relay_node, uint64_t now_ms)
 {
     uint8_t pt[AJP1_MAX_PAYLOAD];
-    struct ajp1_device_record *rec =
-        gw_authenticate(gw, frame, len, hdr, src_mac, now_ms, pt);
+    uint16_t frame_epoch = 0;
+    enum gw_epoch_kind kind = GW_EPOCH_CUR;
+    struct ajp1_device_record *rec = gw_authenticate(
+        gw, frame, len, hdr, src_mac, via_relay_node, now_ms, pt,
+        &frame_epoch, &kind);
     if (!rec)
         return;
+    route_update(rec, via_relay_node);
+    if (kind == GW_EPOCH_CUR && rec->old_epoch_retained &&
+        !rec->rekey.pending) {
+        rec->old_epoch_retained = false;
+        ajp1_memzero(rec->last_rekey_nonce,
+                     sizeof(rec->last_rekey_nonce));
+    }
     if (hdr->len != 6 || memcmp(pt, gw->cfg.hub_node_id, 6) != 0) {
         gw->stat.rx_bad_frame++; /* target_hub 不符，静默丢弃 */
         ajp1_gw_dirty(gw);
         return;
     }
     gw->stat.rx_probe++;
-    const uint8_t *dest = mac_usable(src_mac) ? src_mac : rec->mac;
-    (void)ajp1_gw_send_ack(gw, rec, dest, hdr->seq, hdr->boot,
-                           ACK_RECEIVED, 0, gw->cfg.channel, 0);
+    const uint8_t *dest = ajp1_gw_mac_usable(src_mac) ? src_mac : rec->mac;
+    (void)ajp1_gw_send_ack(gw, rec, dest, via_relay_node, hdr->seq,
+                           hdr->boot, ACK_RECEIVED, 0, gw->cfg.channel,
+                           0, now_ms, true);
     ajp1_gw_dirty(gw);
-}
-
-/* ---------------- Discover（§6） ---------------- */
-
-void ajp1_gw_rx_discover(struct ajp1_gateway *gw, const uint8_t *frame,
-                           const struct ajp1_hdr *hdr)
-{
-    struct ajp1_cbor_node nodes[48];
-    size_t used = 0;
-    int64_t dev_type, fw;
-    bool ok = ajp1_cbor_decode(frame + AJP1_HDR_LEN, hdr->len, nodes, 48,
-                               &used) == AJP1_OK &&
-              nodes[0].type == AJP1_CBOR_MAP &&
-              node_uint(nodes, ajp1_cbor_map_get(nodes, 0, 0), 6, &dev_type) &&
-              node_uint(nodes, ajp1_cbor_map_get(nodes, 0, 2), 0xFFFF, &fw);
-    long model_idx = ok ? ajp1_cbor_map_get(nodes, 0, 1) : -1;
-    char model[17] = {0};
-    if (ok) {
-        if (model_idx < 0 || nodes[model_idx].type != AJP1_CBOR_TEXT ||
-            nodes[model_idx].len > 16)
-            ok = false;
-        else {
-            for (uint32_t i = 0; i < nodes[model_idx].len; i++) {
-                uint8_t ch = nodes[model_idx].bytes[i];
-                if (ch < 0x20 || ch > 0x7E)
-                    ok = false;
-                model[i] = (char)ch;
-            }
-        }
-    }
-    struct ajp1_caps caps;
-    memset(&caps, 0, sizeof(caps));
-    long cap_idx = ok ? ajp1_cbor_map_get(nodes, 0, 3) : -1;
-    if (ok && (cap_idx < 0 || !parse_cap_map(nodes, cap_idx, &caps)))
-        ok = false;
-    if (!ok) {
-        gw->stat.rx_bad_cbor++;
-        return;
-    }
-    gw->stat.rx_discover++;
-    if (gw->cfg.on_discover)
-        gw->cfg.on_discover(gw->cfg.user, hdr->peer_id,
-                            (uint8_t)dev_type, model, (uint16_t)fw, &caps);
+    ajp1_gw_rekey_maybe_trigger(gw, rec, now_ms);
 }
 
 /* ---------------- 收帧分发 ---------------- */

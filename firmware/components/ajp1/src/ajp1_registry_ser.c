@@ -1,22 +1,20 @@
 /*
  * AJP1 注册表序列化/双槽/设备侧配对记录（线级 v0.4 §7.3）。
- * 注册表本体（分配/查找/吊销）在 ajp1_registry.c。
- *
- * 序列化格式（本文件定义，平台层只存字节）：
- *   注册表 blob：magic "AJR1" || ver(1) || home_id_set(1) ||
- *     home_id(16) || device_count(1) || tombstone_count(1) ||
- *     device_count 条定长记录(84B) || tombstone_count * node_id(6B)。
- *     记录字段序：node_id mac device_key key_epoch(BE16) device_type
- *     caps_bits(ble|battery<<1|relay<<2|local_alarm<<3) caps_schema
- *     neg_schema room pair_level replay(established,boot BE16,
- *     highest BE32,bitmap BE64) baseline(established,guard BE16,
- *     last BE16,wrapped) down_seq(BE32) down_boot(BE16)
- *     epoch_start_hub_counter(BE32) epoch_start_available。
- *     last_seen_ms/online 为运行时状态，不持久化（反序列化清零）。
- *   设备侧配对记录：§7.3 字段序，key_epoch BE16，slot_magic="A1"，
- *     slot_crc BE32（CRC32 覆盖此前全部字段）。
- *   双槽槽格式见 ajp1_registry.h 注释（magic "A1" || ver ||
- *     generation BE32 || payload_len BE16 || payload || crc32 BE32）。
+ * 注册表本体在 ajp1_registry.c。格式（本文件定义）：
+ *   blob = "AJR1" || ver || home_id_set || home_id(16) ||
+ *     device_count || tombstone_count || 定长记录*n || 墓碑*6B。
+ *   记录序：node_id mac device_key key_epoch(BE16) device_type
+ *     caps_bits caps_schema neg_schema room pair_level
+ *     replay(est,boot,highest,bitmap) baseline(est,guard,last,
+ *     wrapped) down_seq down_boot epoch_start_hub_counter
+ *     epoch_start_available route_valid route_relay_node(6)。
+ *   ver=3 记录 208B（91B 基础 + Rekey 块 117B：待换钥事务/
+ *   pend 窗口基线/旧 epoch 保留/下行锚点，§8.6）；ver=2 记录
+ *   91B、ver=1 记录 84B（无路由）只读兼容，Rekey 块清零，
+ *   旧固件注册表升级不丢配对。last_seen/online 与发起失败
+ *   节流不持久化。双槽在 ajp1_dual_slot.c。
+ *   设备侧配对记录 §7.3 字段序 + slot_magic/CRC32；
+ *   双槽格式见 ajp1_registry.h。
  */
 #include "ajp1_registry.h"
 
@@ -28,18 +26,18 @@
 #define REG_BLOB_MAGIC1 'J'
 #define REG_BLOB_MAGIC2 'R'
 #define REG_BLOB_MAGIC3 '1'
-#define REG_BLOB_VERSION 1u
+#define REG_BLOB_VERSION 3u
+#define REG_BLOB_VERSION_V2 2u
+#define REG_BLOB_VERSION_V1 1u
 #define REG_BLOB_HDR_LEN 24u
-#define REG_RECORD_LEN 84u
+#define REG_RECORD_LEN 208u
+#define REG_RECORD_LEN_V2 91u
+#define REG_RECORD_LEN_V1 84u
+#define REG_REKEY_BLOCK_LEN 117u /* 208-91，字段序见 serialize */
 
 #define SLOT_MAGIC0 'A'
 #define SLOT_MAGIC1 '1'
 #define SLOT_VERSION 1u
-
-/* 双槽单次读写的工作缓冲上限：注册表 blob 上限 + 槽开销。
- * 超过此上限的 payload 拒绝保存（本层用途即注册表/配对记录，
- * 均远小于此）；零动态分配纪律下不按 slot_cap 任意分配。 */
-#define SLOT_BUF_MAX (AJP1_REGISTRY_BLOB_MAX + AJP1_SLOT_OVERHEAD)
 
 /* 与 ajp1_registry.c 同名小工具（static 各一份，避免内部头）。 */
 static bool id_eq(const uint8_t a[6], const uint8_t b[6])
@@ -102,145 +100,59 @@ static uint64_t get_be64(const uint8_t *p)
     return v;
 }
 
-/* ---------------- 双槽存储 ---------------- */
-
-/* 校验一槽原始字节；有效时写 generation/payload_len。 */
-static bool slot_validate(const uint8_t *buf, size_t len,
-                          uint32_t *gen_out, size_t *payload_len_out)
-{
-    if (len < AJP1_SLOT_OVERHEAD)
-        return false;
-    if (buf[0] != SLOT_MAGIC0 || buf[1] != SLOT_MAGIC1 ||
-        buf[2] != SLOT_VERSION)
-        return false;
-    size_t payload_len = get_be16(buf + 7);
-    if (len != AJP1_SLOT_HDR_LEN + payload_len + AJP1_SLOT_CRC_LEN)
-        return false;
-    uint32_t stored_crc = get_be32(buf + AJP1_SLOT_HDR_LEN + payload_len);
-    if (ajp1_crc32(buf, AJP1_SLOT_HDR_LEN + payload_len) != stored_crc)
-        return false;
-    if (gen_out)
-        *gen_out = get_be32(buf + 3);
-    if (payload_len_out)
-        *payload_len_out = payload_len;
-    return true;
-}
-
-struct slot_probe {
-    bool valid;
-    uint32_t generation;
-    size_t payload_len;
-};
-
-static struct slot_probe slot_probe_one(struct ajp1_dual_slot *ds, int slot,
-                                        uint8_t *buf)
-{
-    struct slot_probe p = {false, 0, 0};
-    size_t len = 0;
-    size_t cap = ds->slot_cap < SLOT_BUF_MAX ? ds->slot_cap : SLOT_BUF_MAX;
-    if (!ds->read(ds->user, slot, buf, cap, &len))
-        return p;
-    if (len > cap)
-        return p; /* 回调违约，按坏槽处理 */
-    p.valid = slot_validate(buf, len, &p.generation, &p.payload_len);
-    return p;
-}
-
-/* 探测两槽并更新 active_slot/generation 为胜出槽（无有效槽时
- * active=-1、generation 保持原值）。返回胜出槽号或 -1。 */
-static int slot_probe_both(struct ajp1_dual_slot *ds, uint8_t *buf,
-                           struct slot_probe probes[2])
-{
-    probes[0] = slot_probe_one(ds, 0, buf);
-    probes[1] = slot_probe_one(ds, 1, buf);
-    int winner = -1;
-    if (probes[0].valid && probes[1].valid)
-        /* generation 大者胜（差值比较抗 32 位回绕） */
-        winner = ((int32_t)(probes[1].generation - probes[0].generation) > 0)
-                     ? 1
-                     : 0;
-    else if (probes[0].valid)
-        winner = 0;
-    else if (probes[1].valid)
-        winner = 1;
-    ds->active_slot = winner;
-    if (winner >= 0)
-        ds->generation = probes[winner].generation;
-    return winner;
-}
-
-bool ajp1_dual_slot_load(struct ajp1_dual_slot *ds,
-                         uint8_t *payload_out, size_t cap, size_t *len_out)
-{
-    if (!ds || !ds->read || !payload_out || !len_out)
-        return false;
-    uint8_t buf[SLOT_BUF_MAX];
-    struct slot_probe probes[2];
-    int winner = slot_probe_both(ds, buf, probes);
-    if (winner < 0)
-        return false; /* 首次启动/两槽皆坏 */
-    if (probes[winner].payload_len > cap)
-        return false; /* 缓冲不足；active/generation 已更新可重试 */
-    /* 重读胜出槽取 payload（探测时只留了元数据，省一份大缓冲）。 */
-    size_t len = 0;
-    size_t read_cap = ds->slot_cap < SLOT_BUF_MAX ? ds->slot_cap : SLOT_BUF_MAX;
-    if (!ds->read(ds->user, winner, buf, read_cap, &len))
-        return false;
-    uint32_t gen = 0;
-    size_t payload_len = 0;
-    if (!slot_validate(buf, len, &gen, &payload_len) ||
-        gen != probes[winner].generation)
-        return false;
-    memcpy(payload_out, buf + AJP1_SLOT_HDR_LEN, payload_len);
-    *len_out = payload_len;
-    return true;
-}
-
-bool ajp1_dual_slot_save(struct ajp1_dual_slot *ds,
-                         const uint8_t *payload, size_t len)
-{
-    if (!ds || !ds->read || !ds->write || (len > 0 && !payload))
-        return false;
-    if (len > AJP1_REGISTRY_BLOB_MAX ||
-        AJP1_SLOT_OVERHEAD + len > ds->slot_cap)
-        return false;
-    uint8_t buf[SLOT_BUF_MAX];
-    if (ds->active_slot < 0) {
-        /* 未 load 过：先探测，避免把 generation 写得比存量槽还旧
-         * 而在下次 load 时被旧数据盖掉。 */
-        struct slot_probe probes[2];
-        (void)slot_probe_both(ds, buf, probes);
-    }
-    int target = (ds->active_slot == 0) ? 1 : 0;
-    uint32_t gen = ds->generation + 1u;
-    buf[0] = SLOT_MAGIC0;
-    buf[1] = SLOT_MAGIC1;
-    buf[2] = SLOT_VERSION;
-    put_be32(buf + 3, gen);
-    put_be16(buf + 7, (uint16_t)len);
-    if (len > 0)
-        memcpy(buf + AJP1_SLOT_HDR_LEN, payload, len);
-    put_be32(buf + AJP1_SLOT_HDR_LEN + len,
-             ajp1_crc32(buf, AJP1_SLOT_HDR_LEN + len));
-    size_t total = AJP1_SLOT_OVERHEAD + len;
-    if (!ds->write(ds->user, target, buf, total))
-        return false;
-    /* 读回校验：逐字节比对。掉电写一半时读回不一致/CRC 不过，
-     * active/generation 不动，下次 load 自动回落旧槽。 */
-    uint8_t back[SLOT_BUF_MAX];
-    size_t back_len = 0;
-    size_t read_cap = ds->slot_cap < SLOT_BUF_MAX ? ds->slot_cap : SLOT_BUF_MAX;
-    if (!ds->read(ds->user, target, back, read_cap, &back_len))
-        return false;
-    if (back_len != total || memcmp(back, buf, total) != 0 ||
-        !slot_validate(back, back_len, NULL, NULL))
-        return false;
-    ds->active_slot = target;
-    ds->generation = gen;
-    return true;
-}
-
 /* ---------------- 注册表序列化 ---------------- */
+
+static bool bool_byte_ok(uint8_t v);
+
+/* Rekey 块内 replay/baseline 定长编码（与基础段同序）。 */
+static void put_replay(uint8_t **pp, const struct ajp1_replay_window *w)
+{
+    uint8_t *p = *pp;
+    *p++ = w->established ? 1 : 0;
+    put_be16(p, w->boot);    p += 2;
+    put_be32(p, w->highest); p += 4;
+    put_be64(p, w->bitmap);  p += 8;
+    *pp = p;
+}
+
+static void put_baseline(uint8_t **pp,
+                         const struct ajp1_boot_baseline *b)
+{
+    uint8_t *p = *pp;
+    *p++ = b->established ? 1 : 0;
+    put_be16(p, b->guard_boot); p += 2;
+    put_be16(p, b->last_boot);  p += 2;
+    *p++ = b->wrapped ? 1 : 0;
+    *pp = p;
+}
+
+static bool get_replay(const uint8_t **pp, struct ajp1_replay_window *w)
+{
+    const uint8_t *p = *pp;
+    if (!bool_byte_ok(p[0]))
+        return false;
+    w->established = p[0] != 0; p += 1;
+    w->boot = get_be16(p);      p += 2;
+    w->highest = get_be32(p);   p += 4;
+    w->bitmap = get_be64(p);    p += 8;
+    *pp = p;
+    return true;
+}
+
+static bool get_baseline(const uint8_t **pp,
+                         struct ajp1_boot_baseline *b)
+{
+    const uint8_t *p = *pp;
+    if (!bool_byte_ok(p[0]) || !bool_byte_ok(p[5]))
+        return false;
+    b->established = p[0] != 0;  p += 1;
+    b->guard_boot = get_be16(p); p += 2;
+    b->last_boot = get_be16(p);  p += 2;
+    b->wrapped = p[0] != 0;      p += 1;
+    *pp = p;
+    return true;
+}
+
 
 size_t ajp1_registry_serialize(const struct ajp1_registry *reg,
                                uint8_t *out, size_t cap)
@@ -295,6 +207,27 @@ size_t ajp1_registry_serialize(const struct ajp1_registry *reg,
         put_be16(p, r->down_boot);           p += 2;
         put_be32(p, r->epoch_start_hub_counter); p += 4;
         *p++ = r->epoch_start_available ? 1 : 0;
+        *p++ = r->route_valid ? 1 : 0;
+        memcpy(p, r->route_relay_node, 6);   p += 6;
+        /* Rekey 块 117B（ver=3）：txn(51) pend(21) old(40) 锚点(5) */
+        *p++ = r->rekey.pending ? 1 : 0;
+        put_be16(p, r->rekey.epoch_new);     p += 2;
+        memcpy(p, r->rekey.nonce, 16);       p += 16;
+        *p++ = r->rekey.attempts;
+        put_be64(p, r->rekey.started_ms);    p += 8;
+        put_be64(p, r->rekey.last_send_ms);  p += 8;
+        put_be64(p, r->rekey.next_retry_ms); p += 8;
+        *p++ = r->rekey.correlation_valid ? 1 : 0;
+        memcpy(p, r->rekey.correlation, 6);  p += 6;
+        put_replay(&p, &r->rekey.pend_replay_up);
+        put_baseline(&p, &r->rekey.pend_baseline_up);
+        *p++ = r->old_epoch_retained ? 1 : 0;
+        put_be16(p, r->old_epoch);           p += 2;
+        put_replay(&p, &r->old_replay_up);
+        put_baseline(&p, &r->old_baseline_up);
+        memcpy(p, r->last_rekey_nonce, 16);  p += 16;
+        put_be32(p, r->epoch_start_down_seq); p += 4;
+        *p++ = r->down_seq_exhausted ? 1 : 0;
     }
     for (size_t i = 0; i < tomb_count; i++) {
         memcpy(p, reg->tombstones[i], 6);
@@ -315,8 +248,13 @@ bool ajp1_registry_deserialize(struct ajp1_registry *reg,
         return false;
     if (buf[0] != REG_BLOB_MAGIC0 || buf[1] != REG_BLOB_MAGIC1 ||
         buf[2] != REG_BLOB_MAGIC2 || buf[3] != REG_BLOB_MAGIC3 ||
-        buf[4] != REG_BLOB_VERSION)
+        (buf[4] != REG_BLOB_VERSION && buf[4] != REG_BLOB_VERSION_V2 &&
+         buf[4] != REG_BLOB_VERSION_V1))
         return false;
+    size_t record_len = buf[4] == REG_BLOB_VERSION    ? REG_RECORD_LEN
+                        : buf[4] == REG_BLOB_VERSION_V2
+                            ? REG_RECORD_LEN_V2
+                            : REG_RECORD_LEN_V1;
     if (!bool_byte_ok(buf[5]))
         return false;
     size_t dev_count = buf[22];
@@ -324,7 +262,7 @@ bool ajp1_registry_deserialize(struct ajp1_registry *reg,
     if (dev_count > AJP1_REGISTRY_MAX_DEVICES ||
         tomb_count > AJP1_REGISTRY_MAX_TOMBSTONES)
         return false;
-    if (len != REG_BLOB_HDR_LEN + dev_count * REG_RECORD_LEN +
+    if (len != REG_BLOB_HDR_LEN + dev_count * record_len +
                    tomb_count * 6)
         return false;
 
@@ -334,7 +272,7 @@ bool ajp1_registry_deserialize(struct ajp1_registry *reg,
     tmp.home_id_set = buf[5] != 0;
     memcpy(tmp.home_id, buf + 6, AJP1_HOME_ID_LEN);
     const uint8_t *p = buf + REG_BLOB_HDR_LEN;
-    for (size_t i = 0; i < dev_count; i++, p += REG_RECORD_LEN) {
+    for (size_t i = 0; i < dev_count; i++, p += record_len) {
         struct ajp1_device_record *r = &tmp.devices[i];
         const uint8_t *q = p;
         memcpy(r->node_id, q, 6);       q += 6;
@@ -377,7 +315,55 @@ bool ajp1_registry_deserialize(struct ajp1_registry *reg,
         r->down_boot = get_be16(q);             q += 2;
         r->epoch_start_hub_counter = get_be32(q); q += 4;
         r->epoch_start_available = q[0] != 0;   q += 1;
-        if ((size_t)(q - p) != REG_RECORD_LEN)
+        if (record_len >= REG_RECORD_LEN_V2) {
+            if (!bool_byte_ok(q[0]))
+                return false;
+            r->route_valid = q[0] != 0;         q += 1;
+            memcpy(r->route_relay_node, q, 6);  q += 6;
+            /* 路由不得指向自己/全零/广播（写坏或篡改的槽） */
+            if (r->route_valid &&
+                (id_is_zero(r->route_relay_node) ||
+                 id_is_broadcast(r->route_relay_node) ||
+                 id_eq(r->route_relay_node, r->node_id)))
+                return false;
+        }
+        if (record_len == REG_RECORD_LEN) {
+            /* Rekey 块：bool 字节偏移 0/44/72/116，窗口/基线
+             * 内部 bool 由 get_* 校验；语义校验防写坏槽推进
+             * 状态机（epoch_new 必须恰为 key_epoch+1）。 */
+            if (!bool_byte_ok(q[0]) || !bool_byte_ok(q[44]) ||
+                !bool_byte_ok(q[72]) || !bool_byte_ok(q[116]))
+                return false;
+            r->rekey.pending = q[0] != 0;        q += 1;
+            r->rekey.epoch_new = get_be16(q);    q += 2;
+            memcpy(r->rekey.nonce, q, 16);       q += 16;
+            r->rekey.attempts = *q++;
+            r->rekey.started_ms = get_be64(q);   q += 8;
+            r->rekey.last_send_ms = get_be64(q); q += 8;
+            r->rekey.next_retry_ms = get_be64(q); q += 8;
+            r->rekey.correlation_valid = q[0] != 0; q += 1;
+            memcpy(r->rekey.correlation, q, 6);  q += 6;
+            if (!get_replay(&q, &r->rekey.pend_replay_up) ||
+                !get_baseline(&q, &r->rekey.pend_baseline_up))
+                return false;
+            r->old_epoch_retained = q[0] != 0;   q += 1;
+            r->old_epoch = get_be16(q);          q += 2;
+            if (!get_replay(&q, &r->old_replay_up) ||
+                !get_baseline(&q, &r->old_baseline_up))
+                return false;
+            memcpy(r->last_rekey_nonce, q, 16);  q += 16;
+            r->epoch_start_down_seq = get_be32(q); q += 4;
+            r->down_seq_exhausted = q[0] != 0;   q += 1;
+            if (r->rekey.pending &&
+                (r->key_epoch == 0xFFFFu ||
+                 r->rekey.epoch_new !=
+                     (uint16_t)(r->key_epoch + 1u)))
+                return false;
+            if (r->old_epoch_retained &&
+                r->old_epoch >= r->key_epoch)
+                return false;
+        }
+        if ((size_t)(q - p) != record_len)
             return false; /* 内部长度自检，防字段序改动漂移 */
         r->used = true;
         /* last_seen_ms/online 运行时状态保持清零 */

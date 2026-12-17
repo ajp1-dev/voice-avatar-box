@@ -186,7 +186,30 @@ jobs:
             "[MQTT-GEN] 网关事件30/31/32、合成27、status/devices 快照" \
             "[MQTT-CMD] 命令 JSON->CBOR/过期/未知/去重" \
             "[MQTT-QUEUE] 离线队列满策略/L3优先/补发顺序/序列化" \
-            "[MQTT-PACE] 补发节流恒速（后端 10条/秒硬约束）"
+            "[MQTT-PACE] 补发节流恒速（后端 10条/秒硬约束）" \
+            "[MQTT-TLS] 连接安全决策/endpoint 解析（显式 tls 标志，不按端口推断）" \
+            "[LIMIT-FLOOD] 轮换MAC洪泛被压到低速率/超限静默" \
+            "[LIMIT-PRIORITY] 占槽洪泛下合法配对有界延迟完成" \
+            "[LIMIT-ABORT] Pair_Error洪泛不锁死合法配对" \
+            "[LIMIT-RESOURCE] 并发上限/超时回收/关窗清理" \
+            "[LIMIT-BUDGET] 单窗口握手预算耗尽静默/重开重置" \
+            "[RELAY-GATE] 默认关门控丢弃/开门控后可达" \
+            "[RELAY-UP] 合法中继事件/ACK回程/篡改重放丢弃" \
+            "[RELAY-DOWN] 下行命令经中继封装/直连清路由/吊销清路由" \
+            "[RELAY-VECTOR] V5拆封/V10封装逐字节" \
+            "[CRL] 向量12/验签/防回滚/查询/持久化" \
+            "[REKEY-V7] 正常全流程双端对跑/epoch+1/新钥往返" \
+            "[REKEY-LOSS] 回复丢失退避重发/逐字节重传收敛" \
+            "[REKEY-OLD] 旧 epoch 保留窗口内处理/窗口外拒绝" \
+            "[REKEY-TRIG] boot/seq/hub_boot 预防性触发" \
+            "[REKEY-PERSIST] 双槽事务掉电模拟/落盘失败回滚" \
+            "[REKEY-MQTT] MQTT 命令69 下行与对账口径" \
+            "[REKEY-DEV-V8] peer_epoch 自愈旧空间重发（向量8）" \
+            "[REKEY-DEV-V9] pending_cmd 捎带0x45/敏感帧先落盘" \
+            "[REKEY-DEV-V11] 冷启动重算回复（向量11）" \
+            "[REKEY-DEV-FREEZE] 冻结线停发/24小时安全故障" \
+            "[REKEY-DEV-OLD] 旧epoch下行保留/确认后拒绝/REPAIRING" \
+            "[REKEY-DEV-SER] 状态序列化/双槽掉电恢复"
           do
             grep -qF "$t" "$LOG" || {
               echo "::error::用例组未执行：$t —— 新增用例可能忘了在 main() 里注册"
@@ -195,7 +218,12 @@ jobs:
           done
           for suite in "AJP1 host test" "AJP1 pair host test" \
                        "AJP1 registry/gateway host test" \
-                       "AJP1 mqtt host test"; do
+                       "AJP1 mqtt host test" \
+                       "AJP1 pair-limit host test" \
+                       "AJP1 relay host test" \
+                       "AJP1 crl host test" \
+                       "AJP1 rekey-gateway host test" \
+                       "AJP1 rekey-device host test"; do
             SUMMARY=$(grep -E "^$suite: 通过 [0-9]+ 项，失败 [0-9]+ 项$" "$LOG" || true)
             if [ -z "$SUMMARY" ]; then
               echo "::error::没找到 $suite 汇总行，测试未真正运行"
@@ -214,7 +242,7 @@ jobs:
             fi
           done
           {
-            echo "### AJP1 核心层宿主测试（③a 向量 + ③b 配对/注册表/网关 + ③c MQTT 桥纯逻辑）"
+            echo "### AJP1 核心层宿主测试（③a 向量 + ③b 配对/注册表/网关 + ③c MQTT 桥 + 限速/中继/CRL/Rekey）"
             echo
             echo '```'
             cat "$LOG"

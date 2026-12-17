@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AJP1 交叉实现验证（第③a+③b期）：Python 参考实现 vs C 核心层逐字节比对。
+"""AJP1 交叉实现验证（第③a+③b+③c Rekey 期）：Python 参考实现 vs C 核心层逐字节比对。
 
 Python 侧调用协议仓 tools/verify_vectors.py 的函数与向量变量重新
 生成帧字节（import 时其全部字面断言会先跑一遍，规范字节被改动
@@ -66,12 +66,24 @@ def python_frames(vv) -> dict[str, str]:
         "V6_K_SHARED": vv.hx(vv.S6),
         "V6_X": vv.hx(vv._uncomp(vv.r6["X"])),
         "V6_Y": vv.hx(vv._uncomp(vv.r6["Y"])),
+        # Rekey §8.6：向量 7 正常 / 8 回复丢失自愈 /
+        # 9 pending_cmd 捎带 / 11 冷启动重算
+        "V7_REQ_CBOR": vv.hx(vv.rk_req_cbor),
+        "V7_REP_CBOR": vv.hx(vv.rk_rep_cbor),
+        "V7_REQ_FRAME": vv.hx(vv.rk_req_frame),
+        "V7_REP_FRAME": vv.hx(vv.rk_rep_frame),
+        "V8_ACK_FRAME": vv.hx(vv.f8),
+        "V8_RESEND_FRAME": vv.hx(vv.f8r),
+        "V9_FRAME": vv.hx(vv.f9),
+        "V11_BUS_FRAME": vv.hx(vv.fhb),
+        "V11_RESEND_FRAME": vv.hx(vv.f11),
+        "V11_ACK_FRAME": vv.hx(vv.f11a),
     }
 
 
 def c_frames() -> dict[str, str]:
     frames = {}
-    for name in ("test_ajp1_host", "test_pair"):
+    for name in ("test_ajp1_host", "test_pair", "test_rekey_gw"):
         exe = HERE / name
         if not exe.exists():
             subprocess.run(["make", "-C", str(HERE), name],

@@ -154,4 +154,18 @@ void pair_backoff_success(struct ajp1_pair_hub *hub, const uint8_t mac[6],
 void pair_unauth_abort(struct ajp1_pair_hub *hub, const uint8_t mac[6],
                        uint8_t level, uint64_t now_ms);
 
+/* 全局未认证限速（ajp1_pair_ratelimit.c） */
+enum pair_admit {
+    PAIR_ADMIT_DENY = 0,     /* 静默丢弃，不回帧 */
+    PAIR_ADMIT_NORMAL,       /* 令牌桶准入 */
+    PAIR_ADMIT_PRIORITY,     /* 持续重试优先道准入（可抢占） */
+};
+void pair_rl_window_open(struct ajp1_pair_hub *hub);
+bool pair_rl_qualified(struct ajp1_pair_hub *hub, const uint8_t mac[6],
+                       uint64_t now_ms);
+enum pair_admit pair_rl_admit(struct ajp1_pair_hub *hub,
+                              const uint8_t mac[6], uint64_t now_ms,
+                              bool slot_busy_other);
+bool pair_rl_abort_admit(struct ajp1_pair_hub *hub, uint64_t now_ms);
+
 #endif /* AJP1_PAIR_INTERNAL_H */

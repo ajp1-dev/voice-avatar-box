@@ -444,6 +444,8 @@ static void test_registry_serialize(void)
     rec.down_boot = 7;
     rec.epoch_start_hub_counter = 0x00010007u;
     rec.epoch_start_available = true;
+    rec.route_valid = true;
+    memcpy(rec.route_relay_node, HUB_NODE, 6);
     ajp1_registry_upsert(&reg, &rec);
     const uint8_t tomb[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01};
     memcpy(reg.tombstones[0], tomb, 6);
@@ -451,7 +453,7 @@ static void test_registry_serialize(void)
 
     uint8_t blob[AJP1_REGISTRY_BLOB_MAX];
     size_t n = ajp1_registry_serialize(&reg, blob, sizeof(blob));
-    check(n == 24 + 84 + 6, "blob 定长");
+    check(n == 24 + 208 + 6, "blob 定长（v3 记录 208B）");
     check(ajp1_registry_serialize(&reg, blob, n - 1) == 0,
           "缓冲不足返回 0");
     struct ajp1_registry reg2;
@@ -476,6 +478,42 @@ static void test_registry_serialize(void)
     check(reg2.home_id_set && memcmp(reg2.home_id, HOME_ID, 16) == 0 &&
               ajp1_registry_is_tombstoned(&reg2, tomb),
           "home_id/墓碑往返");
+    check(r && r->route_valid &&
+              memcmp(r->route_relay_node, HUB_NODE, 6) == 0,
+          "中继路由往返（§11.3）");
+    /* v1 blob 只读兼容：ver=1 + 84B 记录（无路由段） */
+    {
+        uint8_t v1[24 + 84 + 6];
+        memcpy(v1, blob, 24);
+        v1[4] = 1;
+        memcpy(v1 + 24, blob + 24, 84);
+        memcpy(v1 + 24 + 84, blob + 24 + 208, 6);
+        struct ajp1_registry regv1;
+        ajp1_registry_init(&regv1);
+        check(ajp1_registry_deserialize(&regv1, v1, sizeof(v1)),
+              "v1 blob 反序列化兼容");
+        struct ajp1_device_record *rv =
+            ajp1_registry_find(&regv1, DEV_NODE);
+        check(rv && !rv->route_valid && rv->key_epoch == 3,
+              "v1 路由清零、其余字段不丢");
+    }
+    /* v2 blob 只读兼容：ver=2 + 91B 记录（无 Rekey 块） */
+    {
+        uint8_t v2[24 + 91 + 6];
+        memcpy(v2, blob, 24);
+        v2[4] = 2;
+        memcpy(v2 + 24, blob + 24, 91);
+        memcpy(v2 + 24 + 91, blob + 24 + 208, 6);
+        struct ajp1_registry regv2;
+        ajp1_registry_init(&regv2);
+        check(ajp1_registry_deserialize(&regv2, v2, sizeof(v2)),
+              "v2 blob 反序列化兼容");
+        struct ajp1_device_record *rv =
+            ajp1_registry_find(&regv2, DEV_NODE);
+        check(rv && rv->route_valid && !rv->rekey.pending &&
+                  !rv->old_epoch_retained && rv->key_epoch == 3,
+              "v2 路由保留、Rekey 块清零");
+    }
     /* 严格校验负例 */
     check(!ajp1_registry_deserialize(&reg2, blob, n - 1), "截断拒绝");
     uint8_t bad[AJP1_REGISTRY_BLOB_MAX];
@@ -837,8 +875,9 @@ static void test_gw_cbor_checks(void)
     ajp1_gateway_rx(&fx.gw, frame, n, DEV_MAC, 1000);
     check(fx.gw.stat.rx_bad_cbor == 2 && fx.cap.event_count == 0,
           "必填 data 键缺失丢弃");
-    /* 命令区上行 0x40 / 0x45 / 网关事件 30 一律丢弃 */
-    const uint8_t bad_events[3] = {0x40, 0x45, 30};
+    /* 命令区上行 0x40/0x46 / 网关事件 30 一律丢弃；
+     * 0x45 是合法回复方向，畸形回复计 rekey_rejected */
+    const uint8_t bad_events[3] = {0x40, 0x46, 30};
     for (int i = 0; i < 3; i++) {
         clen = cbor_event(cbor, 0, bad_events[i], 0);
         n = seal_up(frame, 3, (uint32_t)(2 + i), 0, cbor, clen);
@@ -846,6 +885,11 @@ static void test_gw_cbor_checks(void)
     }
     check(fx.gw.stat.rx_bad_cbor == 5 && fx.cap.event_count == 0,
           "命令区/网关事件上行丢弃");
+    clen = cbor_event(cbor, 0, 0x45, 0);
+    n = seal_up(frame, 3, 5, 0, cbor, clen);
+    ajp1_gateway_rx(&fx.gw, frame, n, DEV_MAC, 1000);
+    check(fx.gw.stat.rekey_rejected == 1 && fx.cap.event_count == 0,
+          "畸形 0x45 回复拒绝计数");
     /* cap map 更新记录能力 + device_type 更新 */
     ajp1_cbor_writer_init(&w, cbor, sizeof(cbor));
     ajp1_cbor_put_map_hdr(&w, 5);
@@ -1027,7 +1071,7 @@ static void test_gw_command(void)
     /* 拒绝项 */
     check(!ajp1_gateway_send_command(&fx.gw, DEV_NODE, 0x45, NULL, 0,
                                      0, 0, 1000, NULL),
-          "0x45 Rekey 本期拒绝");
+          "0x45 无同步落盘回调 fail-closed 拒绝");
     const uint8_t unknown[6] = {1, 2, 3, 4, 5, 6};
     check(!ajp1_gateway_send_command(&fx.gw, unknown, 0x40, data, dlen,
                                      0, 0, 1000, NULL),

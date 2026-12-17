@@ -582,8 +582,10 @@ static void test_command(void)
           "未知命令号拒绝（可回执）");
     check(translate_cmd("{\"v\":1,\"command_id\":133,\"command\":69,"
                         "\"data\":{}}",
-                        0, &out) == AJP1_MQTT_CMD_REJECT,
-          "rekey 本期拒绝");
+                        0, &out) == AJP1_MQTT_CMD_EXECUTE &&
+              out.cmd_event == 0x45 && out.data_len == 0 &&
+              out.level == 0,
+          "rekey 69 翻译为 0x45 无 data");
     check(translate_cmd("{\"v\":1,\"command_id\":134,\"command\":64,"
                         "\"name\":\"switch_set\","
                         "\"data\":{\"state\":1}}",
@@ -785,6 +787,122 @@ static void test_pacer(void)
           "空闲后仍恒速、无突发");
 }
 
+/* ---------------- 连接安全决策（强制 TLS） ---------------- */
+
+static enum ajp1_mqtt_conn_decision decide(const char *host, int port,
+                                           int tls_flag, bool allow,
+                                           bool insecure)
+{
+    struct ajp1_mqtt_conn_in in = {host, port, tls_flag, allow,
+                                   insecure};
+    return ajp1_mqtt_conn_decide(&in);
+}
+
+static void test_conn_decision(void)
+{
+    g_group = "[MQTT-TLS]";
+    printf("%s 连接安全决策/endpoint 解析（显式 tls 标志，不按端口推断）\n",
+           g_group);
+    /* tls=true：任意端口都 TLS（8883 不是判据） */
+    check(decide("mqtt.example.com", 8883, AJP1_MQTT_TLS_TRUE,
+                 false, false) == AJP1_MQTT_CONN_TLS,
+          "tls=true 8883 走 TLS");
+    check(decide("mqtt.example.com", 8443, AJP1_MQTT_TLS_TRUE,
+                 false, false) == AJP1_MQTT_CONN_TLS,
+          "tls=true 非 8883 端口仍走 TLS");
+    check(decide("mqtt.example.com", 1883, AJP1_MQTT_TLS_TRUE,
+                 false, false) == AJP1_MQTT_CONN_TLS,
+          "tls=true 1883 也走 TLS（不由端口推断）");
+    /* tls=false / 缺失：默认拒绝明文（安全默认，旧 NVS 无标志） */
+    check(decide("mqtt.example.com", 1883, AJP1_MQTT_TLS_FALSE,
+                 false, false) == AJP1_MQTT_CONN_REFUSE_PLAINTEXT,
+          "tls=false 未放行拒绝明文");
+    check(decide("mqtt.example.com", 8883, AJP1_MQTT_TLS_FALSE,
+                 false, false) == AJP1_MQTT_CONN_REFUSE_PLAINTEXT,
+          "tls=false 即使 8883 也拒绝（不由端口推断）");
+    check(decide("mqtt.example.com", 1883, AJP1_MQTT_TLS_MISSING,
+                 false, false) == AJP1_MQTT_CONN_REFUSE_PLAINTEXT,
+          "无 tls 标志（旧 NVS）拒绝明文");
+    /* 编译期放行：仅此路径允许明文 */
+    check(decide("127.0.0.1", 1883, AJP1_MQTT_TLS_FALSE,
+                 true, false) == AJP1_MQTT_CONN_PLAINTEXT,
+          "放行开关开 + tls=false 允许明文");
+    check(decide("127.0.0.1", 1883, AJP1_MQTT_TLS_MISSING,
+                 true, false) == AJP1_MQTT_CONN_PLAINTEXT,
+          "放行开关开 + 无标志允许明文");
+    check(decide("mqtt.example.com", 8883, AJP1_MQTT_TLS_TRUE,
+                 true, false) == AJP1_MQTT_CONN_TLS,
+          "放行开关开也不降级 tls=true");
+    /* OTA 段要求关校验：一律忽略，决策不变 */
+    check(decide("mqtt.example.com", 8883, AJP1_MQTT_TLS_TRUE,
+                 false, true) == AJP1_MQTT_CONN_TLS,
+          "insecure 字段忽略（仍 TLS+校验）");
+    check(decide("mqtt.example.com", 1883, AJP1_MQTT_TLS_FALSE,
+                 false, true) == AJP1_MQTT_CONN_REFUSE_PLAINTEXT,
+          "insecure 字段不能换来明文放行");
+    /* 畸形配置 fail-closed */
+    check(decide("mqtt.example.com", 8883, 2, false, false) ==
+              AJP1_MQTT_CONN_REFUSE_INVALID,
+          "tls 标志=2 畸形拒绝");
+    check(decide("mqtt.example.com", 8883, -2, true, false) ==
+              AJP1_MQTT_CONN_REFUSE_INVALID,
+          "tls 标志=-2 畸形拒绝（放行开关也不救）");
+    check(decide(NULL, 8883, AJP1_MQTT_TLS_TRUE, false, false) ==
+              AJP1_MQTT_CONN_REFUSE_INVALID,
+          "host=NULL 拒绝");
+    check(decide("", 8883, AJP1_MQTT_TLS_TRUE, false, false) ==
+              AJP1_MQTT_CONN_REFUSE_INVALID,
+          "host 空串拒绝");
+    check(decide("mqtt.example.com", 0, AJP1_MQTT_TLS_TRUE,
+                 false, false) == AJP1_MQTT_CONN_REFUSE_INVALID,
+          "port=0 拒绝");
+    check(decide("mqtt.example.com", 65536, AJP1_MQTT_TLS_TRUE,
+                 false, false) == AJP1_MQTT_CONN_REFUSE_INVALID,
+          "port=65536 拒绝");
+    check(ajp1_mqtt_conn_decide(NULL) ==
+              AJP1_MQTT_CONN_REFUSE_INVALID,
+          "in=NULL 拒绝");
+
+    /* endpoint 兜底解析 */
+    char host[96];
+    int port = 0;
+    check(ajp1_mqtt_parse_endpoint("mqtt.example.com:8883", host,
+                                   sizeof(host), &port) &&
+              strcmp(host, "mqtt.example.com") == 0 && port == 8883,
+          "endpoint 域名:8883 解析");
+    check(ajp1_mqtt_parse_endpoint("192.168.1.10:1883", host,
+                                   sizeof(host), &port) &&
+              strcmp(host, "192.168.1.10") == 0 && port == 1883,
+          "endpoint IPv4:1883 解析");
+    check(!ajp1_mqtt_parse_endpoint("mqtt.example.com", host,
+                                    sizeof(host), &port),
+          "endpoint 无冒号拒绝");
+    check(!ajp1_mqtt_parse_endpoint(":8883", host, sizeof(host),
+                                    &port),
+          "endpoint 空 host 拒绝");
+    check(!ajp1_mqtt_parse_endpoint("mqtt.example.com:", host,
+                                    sizeof(host), &port),
+          "endpoint 空端口拒绝");
+    check(!ajp1_mqtt_parse_endpoint("mqtt.example.com:8883x", host,
+                                    sizeof(host), &port),
+          "endpoint 端口带字母拒绝（不许 atoi 猜）");
+    check(!ajp1_mqtt_parse_endpoint("mqtt.example.com:0", host,
+                                    sizeof(host), &port),
+          "endpoint 端口 0 拒绝");
+    check(!ajp1_mqtt_parse_endpoint("mqtt.example.com:65536", host,
+                                    sizeof(host), &port),
+          "endpoint 端口越界拒绝");
+    check(!ajp1_mqtt_parse_endpoint("mqtt.example.com:99999999999",
+                                    host, sizeof(host), &port),
+          "endpoint 端口超长数字拒绝（不溢出）");
+    char tiny[8];
+    check(!ajp1_mqtt_parse_endpoint("mqtt.example.com:8883", tiny,
+                                    sizeof(tiny), &port),
+          "endpoint host 缓冲不足拒绝");
+    check(!ajp1_mqtt_parse_endpoint(NULL, host, sizeof(host), &port),
+          "endpoint NULL 拒绝");
+}
+
 int main(void)
 {
     test_topics();
@@ -794,6 +912,7 @@ int main(void)
     test_command();
     test_queue();
     test_pacer();
+    test_conn_decision();
     printf("AJP1 mqtt host test: 通过 %d 项，失败 %d 项\n", g_pass,
            g_fail);
     printf("结论：**%s**\n", g_fail == 0 ? "绿" : "红");

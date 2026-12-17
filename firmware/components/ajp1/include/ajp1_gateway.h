@@ -8,8 +8,15 @@
  * 落盘回调确认后才回 STORED）。
  *
  * 传输/时钟/存储全部回调注入；MQTT 桥在第③c期接事件出口与
- * 命令入口。本层不做 Rekey 状态机（命令 0x45 上行回复计数
- * 丢弃，③c/后续期接）、不做中继拆封（Relay 帧计数丢弃）。
+ * 命令入口。Rekey 状态机（§8.6）在 ajp1_gateway_rekey.c：
+ * 待换钥事务先同步落盘后发请求、退避重发、双 epoch 试解
+ * 收敛、预防性触发（boot/seq/hub_boot 阈值）。
+ *
+ * 中继拆封（§11，ajp1_gateway_relay.c）已实现但默认不启用：
+ * cfg.relay_enabled=false（cfg 清零即关）时 Relay 帧计数
+ * 静默丢弃、下行恒直连，与未实现时行为一致。无实际多跳
+ * 部署需求不提前增加攻击面；启用条件见 ajp1_gateway_relay.c
+ * 文件头（设备侧中继转发就绪 + 真机多跳验证后再开）。
  */
 #ifndef AJP1_GATEWAY_H
 #define AJP1_GATEWAY_H
@@ -60,6 +67,7 @@ struct ajp1_gateway_cfg {
     uint32_t hub_boot_counter;   /* 完整 32 位，平台层持久化后传入 */
     uint8_t  channel;            /* 当前 Wi-Fi 信道（信标/ACK new_channel） */
     uint8_t  hub_caps;           /* 信标能力位图（§5） */
+    bool     relay_enabled;      /* §11 中继拆封门控，默认 false（关） */
     ajp1_send_fn send;           /* peer_mac=FF..FF 为广播 */
     ajp1_rand_fn rand;
     void *user;
@@ -75,6 +83,11 @@ struct ajp1_gateway_cfg {
                         uint16_t fw, const struct ajp1_caps *caps);
     /* 注册表变更后持久化请求（配对/吊销/基线推进节流由平台层定）。 */
     void (*on_registry_dirty)(void *user);
+    /* 同步立即落盘（Rekey 事务/确认/敏感帧，§8.6/§4.3）：
+     * 平台层须把注册表序列化双槽保存成功后才返回 true。
+     * NULL 或返回 false 时 Rekey 推进 fail-closed（不发请求/
+     * 不确认），普通业务不受影响。 */
+    bool (*persist_registry_now)(void *user);
     /* 命令对账完成（command_result 匹配或过期）。status: 0 成功
      * 1 设备报失败 2 过期未回。correlation 为下发帧 6B 关联。 */
     void (*on_command_done)(void *user, const uint8_t node_id[6],
@@ -84,6 +97,7 @@ struct ajp1_gateway_cfg {
 
 struct ajp1_gateway_cmd {
     bool     used;
+    bool     is_rekey;           /* 0x45：收敛时整组对账完成 */
     uint8_t  node_id[6];
     uint8_t  correlation[6];     /* hub_boot(2B BE)||hub_seq(4B BE) */
     uint64_t expires_ms;
@@ -110,6 +124,19 @@ struct ajp1_gateway {
         uint32_t rx_discover, rx_probe, rx_relay_dropped;
         uint32_t tx_ack, tx_beacon, tx_cmd, tx_notify08;
         uint32_t tx_blocked;   /* WRAP 自检禁发（§4.1） */
+        /* 配对全局限速（镜像 pair hub 计数，见 ratelimit） */
+        uint32_t pair_rate_limited, pair_busy_dropped;
+        uint32_t pair_budget_dropped, pair_abort_limited;
+        uint32_t pair_priority_admitted;
+        /* 中继（§11）：ok=外层认证通过并分发内层；
+         * dropped 含门控关/未知中继/无能力/内层非法 */
+        uint32_t rx_relay_ok, rx_relay_aead_fail, rx_relay_replay;
+        uint32_t rx_relay_rollback, tx_relay;
+        /* Rekey（§8.6）：started 含手动/预防性，triggered 为
+         * 预防性子集；rejected 含 HMAC/epoch 不符的回复 */
+        uint32_t rekey_started, rekey_triggered, tx_rekey_req;
+        uint32_t rx_rekey_reply, rekey_confirmed, rekey_rejected;
+        uint32_t rekey_persist_fail;
     } stat;
 };
 
@@ -134,16 +161,29 @@ void ajp1_gateway_rx(struct ajp1_gateway *gw, const uint8_t *frame,
 /* 周期 tick：配对超时、命令过期。 */
 void ajp1_gateway_tick(struct ajp1_gateway *gw, uint64_t now_ms);
 
-/* 命令下行（§8.6）：cmd_event 0x40-0x46（0x45 Rekey 本期拒绝，
- * 返回 false）；data_cbor 为 data map 的 CBOR 字节（可为 NULL/0
+/* 命令下行（§8.6）：cmd_event 0x40-0x46。0x45 Rekey 走
+ * 状态机（data 必须为空、level 必须 0，epoch/nonce/HMAC 由
+ * 网关生成；已有待换钥事务时加入同一事务立即重发，对账在
+ * 收敛时以 status=0 完成，过期口径与其它命令一致）。
+ * 其余命令 data_cbor 为 data map 的 CBOR 字节（可为 NULL/0
  * 表示无 data，如 sos_confirm）。立即组帧发送并登记对账；
- * correlation_out 可为 NULL。设备未知/队列满返回 false。 */
+ * correlation_out 可为 NULL。设备未知/队列满/落盘失败返回
+ * false。 */
 bool ajp1_gateway_send_command(struct ajp1_gateway *gw,
                                const uint8_t node_id[6], uint8_t cmd_event,
                                const uint8_t *data_cbor, size_t data_len,
                                uint8_t level, uint64_t now_ms,
                                uint32_t ttl_ms,
                                uint8_t correlation_out[6]);
+
+/* 手动发起 Rekey（§8.6，MQTT 命令 69 与预防性触发共用）：
+ * 事务同步落盘后发送请求；已有事务时立即重发同一 nonce。
+ * correlation_out 写最近一次请求帧 correlation，可为 NULL。
+ * 不登记命令对账（send_command 0x45 另行登记）。 */
+bool ajp1_gateway_rekey_start(struct ajp1_gateway *gw,
+                              const uint8_t node_id[6],
+                              uint64_t now_ms,
+                              uint8_t correlation_out[6]);
 
 /* 本地吊销（§13）：删记录+墓碑+事件 30 出口+持久化请求。 */
 bool ajp1_gateway_revoke(struct ajp1_gateway *gw,

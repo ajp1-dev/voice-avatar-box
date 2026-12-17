@@ -787,6 +787,16 @@ size_t ajp1_mqtt_status_json(const struct ajp1_mqtt_status_in *in,
             {"tx_cmd", gw->stat.tx_cmd},
             {"tx_notify08", gw->stat.tx_notify08},
             {"tx_blocked", gw->stat.tx_blocked},
+            {"pair_rate_limited", gw->stat.pair_rate_limited},
+            {"pair_busy_dropped", gw->stat.pair_busy_dropped},
+            {"pair_budget_dropped", gw->stat.pair_budget_dropped},
+            {"pair_abort_limited", gw->stat.pair_abort_limited},
+            {"pair_priority_admitted", gw->stat.pair_priority_admitted},
+            {"rx_relay_ok", gw->stat.rx_relay_ok},
+            {"rx_relay_aead_fail", gw->stat.rx_relay_aead_fail},
+            {"rx_relay_replay", gw->stat.rx_relay_replay},
+            {"rx_relay_rollback", gw->stat.rx_relay_rollback},
+            {"tx_relay", gw->stat.tx_relay},
         };
         jw_str(&w, ",\"stat\":{");
         for (size_t i = 0; i < sizeof(stats) / sizeof(stats[0]); i++) {

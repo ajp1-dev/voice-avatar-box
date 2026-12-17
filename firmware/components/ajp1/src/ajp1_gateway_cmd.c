@@ -74,9 +74,38 @@ bool ajp1_gateway_send_command(struct ajp1_gateway *gw,
 {
     if (!gw || !node_id || level > 3)
         return false;
-    /* 命令区 0x40-0x44/0x46；0x45 Rekey 本期拒绝（§8.6 后续期） */
-    if (cmd_event < 0x40 || cmd_event > 0x46 || cmd_event == 0x45)
+    if (cmd_event < 0x40 || cmd_event > 0x46)
         return false;
+    if (cmd_event == AJP1_CMD_REKEY) {
+        /* Rekey（§8.6）：data/level 由状态机定，调用方不得
+         * 自带；登记对账槽后发起/加入事务，收敛时整组完成，
+         * 过期口径与其它命令一致。 */
+        if (data_len > 0 || level != 0)
+            return false;
+        struct ajp1_device_record *rrec =
+            ajp1_registry_find(gw->registry, node_id);
+        if (!rrec)
+            return false;
+        struct ajp1_gateway_cmd *rslot = NULL;
+        for (size_t i = 0; i < AJP1_GATEWAY_CMD_QUEUE; i++)
+            if (!gw->cmds[i].used) {
+                rslot = &gw->cmds[i];
+                break;
+            }
+        if (!rslot)
+            return false; /* 对账队列满，不发起事务 */
+        uint8_t corr[6];
+        if (!ajp1_gateway_rekey_start(gw, node_id, now_ms, corr))
+            return false;
+        rslot->used = true;
+        rslot->is_rekey = true;
+        memcpy(rslot->node_id, node_id, 6);
+        memcpy(rslot->correlation, corr, 6);
+        rslot->expires_ms = now_ms + ttl_ms;
+        if (correlation_out)
+            memcpy(correlation_out, corr, 6);
+        return true;
+    }
     if (data_len > AJP1_GATEWAY_CMD_DATA_MAX ||
         (data_len > 0 && !data_cbor))
         return false;
@@ -138,11 +167,16 @@ bool ajp1_gateway_send_command(struct ajp1_gateway *gw,
     ajp1_memzero(&ctx, sizeof(ctx));
     if (!key_ok)
         return false;
+    /* 下行路由（§11.3）：门控开且已学习经中继路由时内层
+     * 置 bit6 并封装投递；否则直连。每次下发新分配 seq，
+     * 直连/中继切换重发天然满足新 hub_seq 铁律（§11.2）。 */
+    const uint8_t *via_relay = ajp1_gw_route_for(gw, rec);
     struct ajp1_hdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.type = AJP1_FT_DATA;
     hdr.flags = (uint8_t)(((level & 3u) << 1) | AJP1_FL_DOWN |
-                          (wrap ? AJP1_FL_WRAP : 0));
+                          (wrap ? AJP1_FL_WRAP : 0) |
+                          (via_relay ? AJP1_FL_RELAYED : 0));
     hdr.ttl = 1;
     memcpy(hdr.peer_id, rec->node_id, 6);
     hdr.boot = hub_boot;
@@ -152,12 +186,18 @@ bool ajp1_gateway_send_command(struct ajp1_gateway *gw,
     size_t n = ajp1_frame_seal(key, &hdr, pt, pt_len,
                                frame, sizeof(frame));
     ajp1_memzero(key, sizeof(key));
-    if (n == 0 || !gw->cfg.send ||
-        !gw->cfg.send(gw->cfg.user, rec->mac, frame, n))
+    if (n == 0 || !gw->cfg.send)
         return false; /* seq 已消耗（防 Nonce 复用），不登记对账 */
+    if (via_relay) {
+        if (!ajp1_gw_relay_deliver(gw, via_relay, frame, n, level))
+            return false;
+    } else if (!gw->cfg.send(gw->cfg.user, rec->mac, frame, n)) {
+        return false;
+    }
 
     /* correlation = hub_boot(2B BE) || hub_seq(4B BE)（§9） */
     slot->used = true;
+    slot->is_rekey = false;
     memcpy(slot->node_id, rec->node_id, 6);
     slot->correlation[0] = (uint8_t)(hub_boot >> 8);
     slot->correlation[1] = (uint8_t)hub_boot;
@@ -178,6 +218,7 @@ void ajp1_gateway_tick(struct ajp1_gateway *gw, uint64_t now_ms)
     if (!gw)
         return;
     ajp1_pair_hub_tick(&gw->pair, now_ms);
+    ajp1_gw_rekey_tick(gw, now_ms);
     for (size_t i = 0; i < AJP1_GATEWAY_CMD_QUEUE; i++) {
         struct ajp1_gateway_cmd *cmd = &gw->cmds[i];
         if (!cmd->used || now_ms < cmd->expires_ms)
@@ -212,10 +253,18 @@ bool ajp1_gateway_revoke(struct ajp1_gateway *gw,
                                         1, 0x07);
         }
     }
-    for (size_t i = 0; i < AJP1_REGISTRY_MAX_DEVICES; i++)
+    for (size_t i = 0; i < AJP1_REGISTRY_MAX_DEVICES; i++) {
         if (gw->rollback_limit[i].used &&
             memcmp(gw->rollback_limit[i].node_id, node_id, 6) == 0)
             gw->rollback_limit[i].used = false;
+        /* 被吊销者若是中继，清掉指向它的下行路由（§11.2） */
+        struct ajp1_device_record *r = &gw->registry->devices[i];
+        if (r->used && r->route_valid &&
+            memcmp(r->route_relay_node, node_id, 6) == 0) {
+            r->route_valid = false;
+            memset(r->route_relay_node, 0, 6);
+        }
+    }
     ajp1_gw_emit_gen(gw, 30, node_id, 0, 0, false, 0);
     ajp1_gw_dirty(gw);
     return true;

@@ -21,6 +21,13 @@
  * ack 静默丢弃是硬约束）；下行 QoS0、command_id 去重、过期/
  * 未知/设备未知回合成 27 失败回执。
  *
+ * 连接安全（强制 TLS）：是否 TLS 由 OTA 段显式 tls 标志决定
+ * （NVS int 0/1，ota.cc 存），不按端口推断；tls=true 时
+ * esp_crt_bundle 校验证书链+主机名，TLS 失败只退避重连、
+ * 绝不降级明文；tls=false/无标志（旧 NVS）默认拒绝连接，
+ * 仅 CONFIG_ELDER_AJP1_MQTT_ALLOW_PLAINTEXT（默认关，仅
+ * 开发/冒烟）打开才明文。决策纯逻辑在 ajp1_mqtt_conn.c。
+ *
  * 失败隔离：MQTT 桥任何失败（无凭据/CONNACK 拒绝/断线）只影响
  * 事件上送，事件留在离线队列；本地 ESP-NOW 网关、语音、提醒
  * 不受影响。CONNACK 4/5（口令不符/未授权）长退避不紧循环，
@@ -84,11 +91,13 @@ enum bridge_op {
     OP_MQTT_PUBLISHED,  /* arg = msg_id（PUBACK 对账） */
     OP_MQTT_DATA,       /* topic/payload 为 malloc 副本，任务释放 */
     OP_PUBLISH_OFFLINE, /* 优雅关机最后一报 online:false */
+    OP_REVOKE_DEVICE,   /* node_id 本地吊销（§13） */
 };
 
 struct bridge_cmd {
     uint8_t op;
     char code[AJP1_PAIR_CODE_LEN];
+    uint8_t node_id[6]; /* OP_REVOKE_DEVICE */
     uint32_t seconds;
     int32_t arg;
     char *topic;
@@ -148,6 +157,7 @@ static struct {
     /* 凭据（NVS ajp1_mqtt 命名空间，OTA 下发；口令不打日志） */
     char cred_host[96];
     int cred_port;
+    bool cred_tls; /* 显式 tls 标志的决策结果（非端口推断） */
     char cred_client_id[96];
     char cred_username[64];
     char cred_password[128];
@@ -180,17 +190,30 @@ static void hex6(const uint8_t b[6], char out[13])
 
 /* ---------------- 注册表落盘 ---------------- */
 
-static void registry_save_now(void)
+static bool registry_save_now(void)
 {
     size_t len = ajp1_registry_serialize(&g.registry, g.blob,
                                          sizeof(g.blob));
     if (len == 0 || !ajp1_dual_slot_save(&g.slots, g.blob, len)) {
         ESP_LOGE(TAG, "注册表落盘失败（len=%u）", (unsigned)len);
-        return; /* dirty 保持，60 秒节拍重试 */
+        return false; /* dirty 保持，60 秒节拍重试 */
     }
     g.registry_dirty = false;
     g.last_saved_count = ajp1_registry_count(&g.registry);
     g.last_save_ms = now_ms();
+    return true;
+}
+
+/* Rekey 事务/确认同步落盘（§8.6/§4.3 敏感帧立即落盘）：
+ * 成功后触发 hub/devices 快照（key_epoch 已变化，后端对账
+ * 须及时看到新 epoch）。回调在 bridge 任务上下文执行。 */
+static bool persist_registry_now(void *user)
+{
+    (void)user;
+    if (!registry_save_now())
+        return false;
+    g.snapshot_pending = true;
+    return true;
 }
 
 static void on_registry_dirty(void *user)
@@ -200,7 +223,7 @@ static void on_registry_dirty(void *user)
      * 仅基线推进则节流合并。回调在 bridge 任务上下文执行。
      * 设备数变化同时触发 hub/devices 快照（连接时发）。 */
     if (ajp1_registry_count(&g.registry) != g.last_saved_count) {
-        registry_save_now();
+        (void)registry_save_now();
         g.snapshot_pending = true;
     } else {
         g.registry_dirty = true;
@@ -983,6 +1006,20 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
             event->error_handle->error_type ==
                 MQTT_ERROR_TYPE_CONNECTION_REFUSED)
             cmd.arg = event->error_handle->connect_return_code;
+        else if (g.cred_tls && event->error_handle != NULL &&
+                 event->error_handle->error_type ==
+                     MQTT_ERROR_TYPE_TCP_TRANSPORT)
+            /* TLS 握手/证书校验失败在此明说：退避重连，
+             * 绝不自动降级明文（本桥无降级路径）。证书链
+             * 不受信、SAN 不覆盖主机名、时钟未校准都会走
+             * 这里，esp_tls 错误码供排障。 */
+            ESP_LOGE(TAG, "MQTT TLS 连接失败（esp_err=%s "
+                          "tls_stack=0x%x），不降级明文，退避"
+                          "重连；检查证书链/SAN 主机名/设备时钟",
+                     esp_err_to_name(
+                         event->error_handle->esp_tls_last_esp_err),
+                     (unsigned)event->error_handle
+                         ->esp_tls_stack_err);
         break;
     case MQTT_EVENT_SUBSCRIBED:
         cmd.op = OP_MQTT_SUBSCRIBED;
@@ -1043,8 +1080,17 @@ static bool mqtt_bridge_start(void)
         return false;
     }
     char endpoint[128] = {0};
+    char host_field[96] = {0};
     size_t len = sizeof(endpoint);
     esp_err_t err = nvs_get_str(h, "endpoint", endpoint, &len);
+    len = sizeof(host_field);
+    esp_err_t host_err = nvs_get_str(h, "host", host_field, &len);
+    int32_t port_field = 0;
+    esp_err_t port_err = nvs_get_i32(h, "port", &port_field);
+    /* tls 标志三态：键缺失（旧 NVS）= MISSING，与 ota.cc 在
+     * 段无 tls 时存的 -1 同义，都按拒绝明文处理。 */
+    int32_t tls_flag = AJP1_MQTT_TLS_MISSING;
+    nvs_get_i32(h, "tls", &tls_flag);
     len = sizeof(g.cred_client_id);
     if (err == ESP_OK)
         err = nvs_get_str(h, "client_id", g.cred_client_id, &len);
@@ -1058,39 +1104,77 @@ static bool mqtt_bridge_start(void)
     if (err == ESP_OK)
         nvs_get_i32(h, "keepalive", &keepalive);
     nvs_close(h);
-    if (err != ESP_OK || endpoint[0] == '\0' ||
-        g.cred_client_id[0] == '\0') {
+    if (err != ESP_OK || g.cred_client_id[0] == '\0') {
         ESP_LOGW(TAG, "ajp1_mqtt 凭据不完整（%s），MQTT 桥不启动",
                  esp_err_to_name(err));
         return false;
     }
-    /* endpoint 形如 host:port（后端 ajp1_mqtt_section） */
-    char *colon = strrchr(endpoint, ':');
-    if (colon == NULL || colon == endpoint) {
+    /* host/port 显式字段优先（新段）；缺失时兜底解析旧格式
+     * endpoint。两种形态的安全语义都只由 tls 标志决定。 */
+    if (host_err == ESP_OK && host_field[0] != '\0' &&
+        port_err == ESP_OK) {
+        strcpy(g.cred_host, host_field);
+        g.cred_port = (int)port_field;
+    } else if (!ajp1_mqtt_parse_endpoint(endpoint, g.cred_host,
+                                         sizeof(g.cred_host),
+                                         &g.cred_port)) {
         ESP_LOGE(TAG, "ajp1_mqtt endpoint 形态非法，MQTT 桥不启动");
         return false;
     }
-    *colon = '\0';
-    g.cred_port = atoi(colon + 1);
-    if (g.cred_port <= 0 || g.cred_port > 65535 ||
-        strlen(endpoint) >= sizeof(g.cred_host)) {
-        ESP_LOGE(TAG, "ajp1_mqtt endpoint 端口非法，MQTT 桥不启动");
-        return false;
-    }
-    strcpy(g.cred_host, endpoint);
     g.cred_keepalive = keepalive < 30 ? 30
                        : keepalive > 1200 ? 1200
                                           : (int)keepalive;
 
+    /* 连接安全决策（纯逻辑 ajp1_mqtt_conn_decide）：tls 标志
+     * 决定 TLS/明文/拒绝，不由端口推断；无标志默认拒绝明文，
+     * 仅编译期放行开关打开才明文。OTA 段的关校验字段在
+     * ota.cc 已不存，这里也不读——insecure_requested 恒 false。 */
+    struct ajp1_mqtt_conn_in conn_in = {
+        .host = g.cred_host,
+        .port = g.cred_port,
+        .tls_flag = (int)tls_flag,
+        .allow_plaintext =
+#ifdef CONFIG_ELDER_AJP1_MQTT_ALLOW_PLAINTEXT
+            true,
+#else
+            false,
+#endif
+        .insecure_requested = false,
+    };
+    enum ajp1_mqtt_conn_decision decision =
+        ajp1_mqtt_conn_decide(&conn_in);
+    if (decision == AJP1_MQTT_CONN_REFUSE_PLAINTEXT) {
+        ESP_LOGE(TAG, "ajp1_mqtt %s:%d 无 tls 标志或 tls=false，"
+                      "拒绝明文连接（AJP1 强制 TLS），MQTT 桥不"
+                      "启动、事件留离线队列。后端需配 TLS 证书"
+                      "下发 tls=true 段；开发环境可开 "
+                      "CONFIG_ELDER_AJP1_MQTT_ALLOW_PLAINTEXT",
+                 g.cred_host, g.cred_port);
+        return false;
+    }
+    if (decision == AJP1_MQTT_CONN_REFUSE_INVALID) {
+        ESP_LOGE(TAG, "ajp1_mqtt 配置畸形（host=%s port=%d "
+                      "tls=%ld），MQTT 桥不启动",
+                 g.cred_host, g.cred_port, (long)tls_flag);
+        return false;
+    }
+    g.cred_tls = decision == AJP1_MQTT_CONN_TLS;
+
     esp_mqtt_client_config_t cfg = {0};
     cfg.broker.address.hostname = g.cred_host;
     cfg.broker.address.port = g.cred_port;
-    if (g.cred_port == 8883) {
+    if (g.cred_tls) {
         cfg.broker.address.transport = MQTT_TRANSPORT_OVER_SSL;
+        /* cert bundle 校验证书链，主机名校验显式不跳过：
+         * 证书 SAN 必须覆盖 cred_host。TLS 失败只退避重连，
+         * 本桥不存在降级明文的路径。 */
         cfg.broker.verification.crt_bundle_attach =
             esp_crt_bundle_attach;
+        cfg.broker.verification.skip_cert_common_name_check = false;
     } else {
         cfg.broker.address.transport = MQTT_TRANSPORT_OVER_TCP;
+        ESP_LOGW(TAG, "AJP1 MQTT 明文连接（编译期放行开关已开，"
+                      "仅开发/冒烟，生产绝不能开）");
     }
     cfg.credentials.client_id = g.cred_client_id;
     cfg.credentials.username = g.cred_username;
@@ -1120,10 +1204,10 @@ static bool mqtt_bridge_start(void)
         g.mqtt = NULL;
         return false;
     }
-    ESP_LOGI(TAG, "MQTT 桥启动：%s:%d client_id=%s keepalive=%d"
-                  "（口令不打日志）",
-             g.cred_host, g.cred_port, g.cred_client_id,
-             g.cred_keepalive);
+    ESP_LOGI(TAG, "MQTT 桥启动：%s:%d tls=%s client_id=%s "
+                  "keepalive=%d（口令不打日志）",
+             g.cred_host, g.cred_port, g.cred_tls ? "是" : "否(放行)",
+             g.cred_client_id, g.cred_keepalive);
     return true;
 }
 
@@ -1139,6 +1223,15 @@ static void handle_cmd(const struct bridge_cmd *cmd)
     } else if (cmd->op == 2) {
         ajp1_gateway_close_pair_window(&g.gateway);
         ESP_LOGI(TAG, "配对窗口已关闭");
+    } else if (cmd->op == OP_REVOKE_DEVICE) {
+        /* 吊销在网关任务内执行：事件 30 经 on_gen_event 入队
+         * 并置 snapshot_pending，注册表计数变化经
+         * on_registry_dirty 立即落盘 + 快照（现有路径）。 */
+        char node[13];
+        hex6(cmd->node_id, node);
+        bool ok = ajp1_gateway_revoke(&g.gateway, cmd->node_id);
+        ESP_LOGW(TAG, "本地吊销 node=%s %s", node,
+                 ok ? "完成（事件30/快照已触发）" : "失败（设备不存在）");
     } else {
         handle_mqtt_op(cmd);
     }
@@ -1276,6 +1369,7 @@ bool elder_ajp1_start(void)
     cfg.hub_boot_counter = boot_counter;
     cfg.channel = ajp1_espnow_channel(); /* Wi-Fi 未起时为 0，任务内刷新 */
     cfg.hub_caps = 0; /* bit0 BLE / bit1 中继 / bit2 HA 本期均不支持 */
+    cfg.relay_enabled = false; /* §11 中继默认不启用（见 relay 文件头） */
     cfg.send = ajp1_espnow_send;
     cfg.rand = bridge_rand;
     cfg.user = NULL;
@@ -1284,6 +1378,7 @@ bool elder_ajp1_start(void)
     cfg.on_gen_event = on_gen_event;
     cfg.on_discover = on_discover;
     cfg.on_registry_dirty = on_registry_dirty;
+    cfg.persist_registry_now = persist_registry_now;
     cfg.on_command_done = on_command_done;
     ajp1_gateway_init(&g.gateway, &cfg, &g.registry);
     ajp1_memzero(&cfg, sizeof(cfg));
@@ -1362,6 +1457,16 @@ void elder_ajp1_publish_offline(void)
     xQueueSend(g.cmd_queue, &cmd, 0);
 }
 
+bool elder_ajp1_revoke_device(const uint8_t node_id[6])
+{
+    if (!g.started || node_id == NULL)
+        return false;
+    struct bridge_cmd cmd = {0};
+    cmd.op = OP_REVOKE_DEVICE;
+    memcpy(cmd.node_id, node_id, 6);
+    return xQueueSend(g.cmd_queue, &cmd, 0) == pdTRUE;
+}
+
 #else /* !CONFIG_ELDER_AJP1_ENABLE —— 空实现，零行为变化 */
 
 bool elder_ajp1_start(void)
@@ -1382,6 +1487,12 @@ void elder_ajp1_close_pair_window(void)
 
 void elder_ajp1_publish_offline(void)
 {
+}
+
+bool elder_ajp1_revoke_device(const uint8_t node_id[6])
+{
+    (void)node_id;
+    return false;
 }
 
 #endif /* CONFIG_ELDER_AJP1_ENABLE */

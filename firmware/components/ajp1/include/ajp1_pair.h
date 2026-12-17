@@ -10,6 +10,17 @@
  * 材料（§7.4 第 6 步）。只有密码学验证过的失败才计入退避
  * （§7.2 Pair_Error 安全边界四条），未认证 Pair_Error 只终止
  * 当次握手、不计数、不落盘。
+ *
+ * 全局未认证限速（与 (MAC,级别) 退避叠加，防轮换 MAC 洪泛：
+ * 退避按 MAC 记账，轮换 MAC 每台都是"首次失败"，且每轮 M1
+ * 都逼网关做 PBKDF2+SPAKE2++签名。参数理由见
+ * ajp1_pair_ratelimit.c 文件头）：M1 密码学准入令牌桶 +
+ * 未认证中止令牌桶 + 单窗口握手预算 + 并发上限 1（单槽，
+ * 本状态机结构即上限）+ 持续重试的优先准入道。超限一律
+ * 静默丢弃 + 计数，不回帧（不给攻击者速率/状态预言机，
+ * 也不产生反射流量）；不发事件 31（语义是 (MAC,级别)
+ * 锁定，轮换 MAC 逐条上送会洪泛离线队列），可见性走
+ * 网关 stat 计数经 hub/status 上报，后端按增量告警。
  */
 #ifndef AJP1_PAIR_H
 #define AJP1_PAIR_H
@@ -181,6 +192,35 @@ struct ajp1_pair_backoff_entry {
     uint64_t delay_until_ms;    /* 延迟响应到期（最小重发起间隔） */
 };
 
+/* ---- 全局未认证限速参数（理由见 ajp1_pair_ratelimit.c） ---- */
+#define AJP1_PAIR_ADMIT_BURST        12u    /* M1 准入桶容量 */
+#define AJP1_PAIR_ADMIT_REFILL_MS    5000u  /* 1 令牌/5 秒 = 12/分钟 */
+#define AJP1_PAIR_ABORT_BURST        8u     /* 未认证中止桶容量 */
+#define AJP1_PAIR_ABORT_REFILL_MS    5000u
+#define AJP1_PAIR_WINDOW_BUDGET      32u    /* 单窗口准入握手上限 */
+#define AJP1_PAIR_PRIORITY_SLOTS     16u    /* 持续重试记录表 */
+#define AJP1_PAIR_PRIORITY_MIN_TRIES 3u     /* 被拒尝试次数门槛 */
+#define AJP1_PAIR_PRIORITY_MIN_SPAN_MS 10000u /* 且跨度 >=10 秒 */
+#define AJP1_PAIR_PRIORITY_COOLDOWN_MS 30000u /* 优先道全局冷却 */
+#define AJP1_PAIR_PREEMPT_MIN_AGE_MS 10000u /* 占槽握手可被抢占年龄 */
+
+struct ajp1_pair_token_bucket {
+    uint32_t tokens_milli;   /* 千分之一令牌，整数演算免浮点 */
+    uint64_t last_refill_ms;
+    bool     initialized;
+};
+
+/* 被限速/占槽拒绝的 M1 持续重试记录：合法设备会按固定节拍
+ * 重试同一 MAC，轮换 MAC 洪泛每台只出现一两次——据此给
+ * 持续重试者开一条严格限速的优先道（有界延迟，见实现）。 */
+struct ajp1_pair_retry_entry {
+    bool     used;
+    uint8_t  mac[6];
+    uint8_t  tries;          /* 被拒尝试计数（封顶 255） */
+    uint64_t first_ms;
+    uint64_t last_ms;
+};
+
 enum ajp1_pair_hub_state {
     AJP1_PH_IDLE = 0,
     AJP1_PH_WAIT_M3,   /* M2 已发，等 M3 */
@@ -193,10 +233,19 @@ struct ajp1_pair_hub {
     uint64_t window_deadline_ms;
     bool     code_set;
     char     code[AJP1_PAIR_CODE_LEN];
-    /* 当前握手 */
+    /* 当前握手（并发上限 = 1，单槽即结构上限） */
     uint8_t  dev_mac[6];
     uint8_t  level;
     uint64_t deadline_ms;
+    uint64_t handshake_start_ms; /* 准入时刻（抢占年龄判定） */
+    /* 全局限速状态（抗滥用状态：关窗不清，与退避表同口径；
+     * 临时握手材料关窗立即清零，见 ajp1_pair.c） */
+    struct ajp1_pair_token_bucket admit_bucket;
+    struct ajp1_pair_token_bucket abort_bucket;
+    struct ajp1_pair_retry_entry retry[AJP1_PAIR_PRIORITY_SLOTS];
+    uint64_t priority_last_ms;   /* 上次优先准入（冷却判定） */
+    bool     priority_used;      /* priority_last_ms 是否有效 */
+    uint32_t window_handshakes;  /* 本窗口已准入握手数（预算） */
     struct ajp1_spake2p_ctx spake;
     uint8_t  transcript[AJP1_TRANSCRIPT_MAX];
     size_t   transcript_len;
@@ -207,8 +256,15 @@ struct ajp1_pair_hub {
     uint8_t  fk_hub[16];
     uint8_t  m1_hash4[4];       /* Pair_Error 载荷哈希（M1 阶段） */
     struct ajp1_pair_backoff_entry backoff[AJP1_PAIR_BACKOFF_SLOTS];
-    /* 计数器（排障可见性） */
+    /* 计数器（排障可见性；限速计数由网关镜像进 gateway stat
+     * 并经 hub/status 上报） */
     uint32_t stat_started, stat_ok, stat_fail_crypto, stat_fail_other;
+    uint32_t stat_rate_limited;   /* M1 准入桶空静默丢弃 */
+    uint32_t stat_busy_dropped;   /* 并发槽被占且未获优先准入 */
+    uint32_t stat_budget_dropped; /* 单窗口预算耗尽静默丢弃 */
+    uint32_t stat_abort_limited;  /* 未认证中止超限被忽略 */
+    uint32_t stat_priority_admitted; /* 优先道准入（含抢占） */
+    uint32_t stat_preempted;      /* 占槽握手被优先道抢占 */
 };
 
 void ajp1_pair_hub_init(struct ajp1_pair_hub *hub,

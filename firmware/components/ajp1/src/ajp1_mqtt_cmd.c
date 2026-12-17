@@ -319,7 +319,7 @@ static bool j_get_int(const struct jnode *nodes, size_t obj_idx,
 
 #define ERR_FORMAT   0x0Cu /* §9 格式错误 */
 #define ERR_EXPIRED  0x0Du /* §9 命令已过期 */
-#define ERR_INTERNAL 0x06u /* §9 内部错误（rekey 本期未接） */
+#define ERR_INTERNAL 0x06u /* §9 内部错误 */
 #define TTL_DEFAULT_MS 120000u
 #define TTL_MIN_MS     5000u
 #define TTL_MAX_MS     3600000u
@@ -511,8 +511,11 @@ enum ajp1_mqtt_cmd_verdict ajp1_mqtt_command_translate(
         out->level = 1;
         break;
     }
-    case 69: /* rekey：网关本期拒绝 0x45，不执行回失败 */
-        return reject(out, ERR_INTERNAL);
+    case 69: /* rekey（§8.6）：无 data，epoch/nonce/HMAC 由
+              * 网关状态机生成；对账在收敛时以合成 27 完成，
+              * 口径与其它命令一致（过期/失败同理） */
+        out->level = 0;
+        break;
     case 70: /* switch_set {10:state 0/1} */
         if (!has_data ||
             !j_get_int(nodes, d, "state", 0, 1, &a))

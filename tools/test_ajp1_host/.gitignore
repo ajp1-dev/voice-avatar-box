@@ -3,3 +3,8 @@ test_ajp1_host
 test_mqtt
 test_pair
 test_registry_gateway
+test_pair_limit
+test_relay
+test_crl
+test_rekey_gw
+test_rekey_dev

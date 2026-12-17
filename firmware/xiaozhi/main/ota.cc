@@ -190,7 +190,9 @@ esp_err_t Ota::CheckVersion() {
     // 解析用 CONFIG_ELDER_AJP1_ENABLE 守卫：开关关时本段代码
     // 不存在，OTA 行为与接入前逐字一致（零变化）；开关开时
     // 也只写 NVS、不启动任何连接，连接由 AJP1 桥在网关启动
-    // 时按 NVS 凭据建立。main 能看到该宏：elder 的
+    // 时按 NVS 凭据建立。段带显式 tls 布尔（强制 TLS）：桥据
+    // 此决定 TLS/明文/拒绝，不按端口推断；无 tls 标志按拒绝
+    // 明文处理（见下方 tls_seen 处理与 ajp1_mqtt.h 决策表）。main 能看到该宏：elder 的
     // Kconfig.projbuild 随组件拷入 xiaozhi 树后由 IDF 全局
     // 注入 sdkconfig.h，elder_bridge.cc（编进 main）已用同一
     // 宏守卫 elder_ajp1_start() 调用点。
@@ -202,8 +204,25 @@ esp_err_t Ota::CheckVersion() {
     if (cJSON_IsObject(ajp1_mqtt)) {
         Settings settings("ajp1_mqtt", true);
         cJSON *item = NULL;
+        bool tls_seen = false;
         cJSON_ArrayForEach(item, ajp1_mqtt) {
-            if (cJSON_IsString(item)) {
+            // 安全配置（强制 TLS）：tls 是布尔，通用 string/number
+            // 循环存不下它，必须显式存成 NVS int 0/1，AJP1 桥据此
+            // 决定 TLS（不按端口推断）。关闭证书校验类字段一律
+            // 不存不认：校验策略是编译期决定，服务端下发无权降级
+            // （后端也不会下发，这里防的是被攻破/写错的服务端）。
+            if (strcmp(item->string, "tls") == 0 && cJSON_IsBool(item)) {
+                settings.SetInt("tls", cJSON_IsTrue(item) ? 1 : 0);
+                tls_seen = true;
+            } else if (strcmp(item->string, "verify") == 0 ||
+                       strcmp(item->string, "insecure") == 0 ||
+                       strcmp(item->string, "skip_verify") == 0 ||
+                       strcmp(item->string, "tls_verify") == 0 ||
+                       strcmp(item->string, "allow_insecure") == 0) {
+                ESP_LOGW(TAG, "AJP1 mqtt section field %s ignored "
+                              "(cert verification is not server-configurable)",
+                         item->string);
+            } else if (cJSON_IsString(item)) {
                 if (settings.GetString(item->string) != item->valuestring) {
                     settings.SetString(item->string, item->valuestring);
                 }
@@ -212,6 +231,12 @@ esp_err_t Ota::CheckVersion() {
                     settings.SetInt(item->string, item->valueint);
                 }
             }
+        }
+        if (!tls_seen) {
+            // 段里没有 tls 标志（旧后端）：清掉 NVS 里可能残留的
+            // 旧标志，桥按「无标志=拒绝明文」处理。留着旧值会让
+            // 一次服务端回退静默沿用过期的安全配置。
+            settings.SetInt("tls", -1);
         }
         has_ajp1_mqtt_config_ = true;
         ESP_LOGI(TAG, "AJP1 mqtt section stored to NVS ajp1_mqtt");

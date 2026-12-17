@@ -20,6 +20,10 @@ on:
       - 'firmware/components/elder/Kconfig.projbuild'
       - 'firmware/components/elder/CMakeLists.txt'
       - 'firmware/components/elder/src/elder_bridge.cc'
+      # ota.cc 的 ajp1_mqtt 段解析（含 tls 标志存 NVS）在
+      # ELDER_AJP1_ENABLE 关形态下被 #if 跳过，必须在此触发
+      # 开形态编译，否则该段写错字段名也一路假绿。
+      - 'firmware/xiaozhi/main/ota.cc'
       - '.github/workflows/firmware-build-ajp1.yml'
   workflow_dispatch:
 

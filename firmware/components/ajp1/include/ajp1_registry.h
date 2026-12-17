@@ -36,6 +36,24 @@ struct ajp1_caps {
     uint8_t schema_version;
 };
 
+/* 网关侧待换钥事务（§8.6 第 1 条：发钥前先持久化，重启后
+ * 按事务继续退避重发同一 nonce，不得静默丢弃）。pend_* 为
+ * epoch_new 的上行重放窗口/boot 基线（确认前新 epoch 帧
+ * 先试解，首帧在此建立 guard，§4.1 首帧锚点）。 */
+struct ajp1_rekey_txn {
+    bool     pending;
+    uint16_t epoch_new;          /* 恒为 key_epoch+1 */
+    uint8_t  nonce[16];
+    uint8_t  attempts;           /* 已发送次数（退避档位） */
+    uint64_t started_ms;
+    uint64_t last_send_ms;
+    uint64_t next_retry_ms;
+    bool     correlation_valid;  /* 最近一次请求帧 correlation */
+    uint8_t  correlation[6];     /* hub_boot(2B BE)||hub_seq(4B BE) */
+    struct ajp1_replay_window pend_replay_up;
+    struct ajp1_boot_baseline pend_baseline_up;
+};
+
 /* 网关侧一条配对记录。replay/baseline 为运行时状态，随注册表
  * 一同序列化持久化（§4.1 强制持久化、§4.3 同次提交）。 */
 struct ajp1_device_record {
@@ -60,6 +78,28 @@ struct ajp1_device_record {
     bool     epoch_start_available;
     uint64_t last_seen_ms;        /* 运行时，不持久化语义 */
     bool     online;
+    /* 下行中继路由（§11.3）：最后一次经哪个中继听到本设备；
+     * 直连听到后清除。持久化（重启后下行仍可经中继），
+     * 中继被吊销时网关清掉指向它的路由。route_valid=false
+     * 表示直连。 */
+    bool     route_valid;
+    uint8_t  route_relay_node[6];
+    /* Rekey（§8.6）：待换钥事务 + 确认后旧 epoch 保留窗口。
+     * 旧 epoch 保留到第一条新 epoch 业务帧到达为止（在途旧
+     * 帧不丢、重放窗口防重放；last_rekey_nonce 供确认后
+     * 重复回复的 HMAC 复验与再 ACK）。 */
+    struct ajp1_rekey_txn rekey;
+    bool     old_epoch_retained;
+    uint16_t old_epoch;
+    struct ajp1_replay_window old_replay_up;
+    struct ajp1_boot_baseline old_baseline_up;
+    uint8_t  last_rekey_nonce[16];
+    /* 本 epoch 下行计数锚点（冻结线按 epoch 内帧数判，§4.2；
+     * hub_boot 世代变化时随 down_seq 一同归零） */
+    uint32_t epoch_start_down_seq;
+    bool     down_seq_exhausted; /* 已分配 0xFFFFFFFF，待 hub 重启 */
+    uint64_t last_rekey_attempt_ms; /* 运行时：发起失败节流 */
+    bool     rekey_attempt_failed;
 };
 
 struct ajp1_registry {

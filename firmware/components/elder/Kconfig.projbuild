@@ -234,4 +234,24 @@ menu "老人陪伴 & 提醒助手 (Elder Companion)"
             CONFIG_MBEDTLS_ECP_DP_SECP256R1_ENABLED=y 覆盖
             回来即可。
 
+    config ELDER_AJP1_MQTT_ALLOW_PLAINTEXT
+        bool "允许 AJP1 MQTT 明文连接（仅开发/冒烟，生产绝不能开）"
+        depends on ELDER_AJP1_ENABLE
+        default n
+        help
+            默认关闭：AJP1 MQTT 连接强制 TLS。OTA 下发的
+            ajp1_mqtt 段带显式 tls 标志，tls=true 时用
+            esp_crt_bundle 校验证书链+主机名连接（任意端口，
+            不按 8883 推断），TLS 失败只退避重连、绝不自动
+            降级明文；tls=false 或段/NVS 无 tls 标志（旧后端、
+            旧 NVS 存量）时拒绝连接，事件留在离线队列。
+
+            打开本开关后，tls=false/无标志时允许明文连接。
+            ⚠️ 风险：明文信道里 MQTT 口令（确定性派生、无
+            过期）与家庭事件（跌倒/服药）、家属命令全部裸奔，
+            网络攻击者截获口令即可长期冒充网关上送伪造事件、
+            接收命令。本开关只为本地开发/冒烟免备证书而存在，
+            生产固件绝不能打开；后端侧对应开关是
+            ELDER_AJP1_MQTT_ALLOW_PLAINTEXT，两边都要开才通。
+
 endmenu

@@ -30,21 +30,36 @@
 
 /* ---------------- 共享小工具（internal 头声明） ---------------- */
 
-void ajp1_gw_session_ctx(struct ajp1_gateway *gw,
-                         const struct ajp1_device_record *rec,
-                         struct ajp1_session_ctx *ctx)
+void ajp1_gw_session_ctx_epoch(struct ajp1_gateway *gw,
+                               const struct ajp1_device_record *rec,
+                               uint16_t key_epoch,
+                               struct ajp1_session_ctx *ctx)
 {
     memset(ctx, 0, sizeof(*ctx));
     memcpy(ctx->device_key, rec->device_key, AJP1_DEVICE_KEY_LEN);
     memcpy(ctx->home_id, gw->registry->home_id, AJP1_HOME_ID_LEN);
     memcpy(ctx->hub_node, gw->cfg.hub_node_id, 6);
     memcpy(ctx->dev_node, rec->node_id, 6);
-    ctx->key_epoch = rec->key_epoch;
+    ctx->key_epoch = key_epoch;
 }
 
-bool ajp1_gw_next_down_seq(struct ajp1_gateway *gw,
-                           struct ajp1_device_record *rec,
-                           uint32_t *seq_out, bool *wrap_flag_out)
+void ajp1_gw_session_ctx(struct ajp1_gateway *gw,
+                         const struct ajp1_device_record *rec,
+                         struct ajp1_session_ctx *ctx)
+{
+    ajp1_gw_session_ctx_epoch(gw, rec, rec->key_epoch, ctx);
+}
+
+bool ajp1_gw_persist_now(struct ajp1_gateway *gw)
+{
+    return gw->cfg.persist_registry_now &&
+           gw->cfg.persist_registry_now(gw->cfg.user);
+}
+
+bool ajp1_gw_next_down_seq_ex(struct ajp1_gateway *gw,
+                              struct ajp1_device_record *rec,
+                              bool allow_freeze_bypass,
+                              uint32_t *seq_out, bool *wrap_flag_out)
 {
     struct ajp1_send_check chk = ajp1_wrap_sender_check(
         rec->epoch_start_available, rec->epoch_start_hub_counter,
@@ -55,18 +70,50 @@ bool ajp1_gw_next_down_seq(struct ajp1_gateway *gw,
     if (rec->down_boot != hub_boot) {
         rec->down_boot = hub_boot;
         rec->down_seq = 0; /* 新 hub_boot 世代 seq 归零（§4.2） */
+        rec->epoch_start_down_seq = 0;
+        rec->down_seq_exhausted = false;
     }
-    *seq_out = rec->down_seq++;
+    if (rec->down_seq_exhausted)
+        return false; /* seq 空间耗尽，待 hub 重启（correlation
+                         跨 Rekey 不重置，§4.2，不得回绕复用） */
+    /* 冻结线（§4.2）：本 epoch 内下行帧数到线停发旧 epoch
+     * 一切加密帧；Rekey 请求是唯一例外（逃生通道）。 */
+    if (!allow_freeze_bypass &&
+        (uint32_t)(rec->down_seq - rec->epoch_start_down_seq) >=
+            AJP1_SEQ_FREEZE)
+        return false;
+    *seq_out = rec->down_seq;
+    if (rec->down_seq == 0xFFFFFFFFu)
+        rec->down_seq_exhausted = true; /* 末号已分配，不回绕 */
+    else
+        rec->down_seq++;
     *wrap_flag_out = chk.wrap_flag;
     return true;
+}
+
+bool ajp1_gw_next_down_seq(struct ajp1_gateway *gw,
+                           struct ajp1_device_record *rec,
+                           uint32_t *seq_out, bool *wrap_flag_out)
+{
+    return ajp1_gw_next_down_seq_ex(gw, rec, false, seq_out,
+                                    wrap_flag_out);
+}
+
+bool ajp1_gw_mac_usable(const uint8_t mac[6])
+{
+    static const uint8_t zero[6] = {0};
+    static const uint8_t ff[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    return memcmp(mac, zero, 6) != 0 && memcmp(mac, ff, 6) != 0;
 }
 
 bool ajp1_gw_send_ack(struct ajp1_gateway *gw,
                       struct ajp1_device_record *rec,
                       const uint8_t dest_mac[6],
+                      const uint8_t *via_relay_node,
                       uint32_t ack_seq, uint16_t ack_boot,
                       uint8_t status, uint8_t error_code,
-                      uint8_t new_channel, uint8_t level)
+                      uint8_t new_channel, uint8_t level,
+                      uint64_t now_ms, bool allow_rekey_piggyback)
 {
     uint32_t seq;
     bool wrap;
@@ -74,7 +121,15 @@ bool ajp1_gw_send_ack(struct ajp1_gateway *gw,
         gw->stat.tx_blocked++; /* WRAP 自检禁发（§4.1） */
         return false;
     }
-    uint8_t pt[12];
+    /* Class B 路径（§8.6 第 5 条）：待换钥时 ACK 捎带 0x45
+     * 请求（节流在 piggyback 内）；pending_cmd 内部 level 与
+     * ACK 帧头 level 独立（§9）。 */
+    uint8_t pending[AJP1_REKEY_REQ_CBOR_LEN];
+    size_t pending_len = 0;
+    if (allow_rekey_piggyback)
+        pending_len = ajp1_gw_rekey_piggyback(gw, rec, now_ms,
+                                               pending);
+    uint8_t pt[12 + AJP1_REKEY_REQ_CBOR_LEN];
     pt[0] = (uint8_t)(ack_seq >> 24);
     pt[1] = (uint8_t)(ack_seq >> 16);
     pt[2] = (uint8_t)(ack_seq >> 8);
@@ -86,7 +141,9 @@ bool ajp1_gw_send_ack(struct ajp1_gateway *gw,
     pt[8] = (uint8_t)(rec->key_epoch >> 8);
     pt[9] = (uint8_t)rec->key_epoch;
     pt[10] = new_channel;
-    pt[11] = 0; /* pending_cmd_len：本期不捎带命令 */
+    pt[11] = (uint8_t)pending_len; /* pending_cmd_len（§9） */
+    if (pending_len > 0)
+        memcpy(pt + 12, pending, pending_len);
     struct ajp1_session_ctx ctx;
     ajp1_gw_session_ctx(gw, rec, &ctx);
     uint8_t key[AJP1_AES_KEY_LEN];
@@ -96,23 +153,63 @@ bool ajp1_gw_send_ack(struct ajp1_gateway *gw,
     struct ajp1_hdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.type = AJP1_FT_ACK;
+    /* 经中继投递的内层 ACK 置 bit6（§11.2）；直连/中继切换
+     * 重发必须分配新 hub_seq——本函数每次都新分配，天然满足 */
     hdr.flags = (uint8_t)(((level & 3u) << 1) | AJP1_FL_DOWN |
-                          (wrap ? AJP1_FL_WRAP : 0));
+                          (wrap ? AJP1_FL_WRAP : 0) |
+                          (via_relay_node ? AJP1_FL_RELAYED : 0));
     hdr.ttl = 1;
     memcpy(hdr.peer_id, rec->node_id, 6);
     hdr.boot = hub_boot;
     hdr.seq = seq;
-    hdr.len = sizeof(pt);
+    hdr.len = (uint16_t)(12 + pending_len);
     uint8_t frame[AJP1_MTU];
-    size_t n = ajp1_frame_seal(key, &hdr, pt, sizeof(pt),
+    size_t n = ajp1_frame_seal(key, &hdr, pt, 12 + pending_len,
                                frame, sizeof(frame));
     ajp1_memzero(key, sizeof(key));
     ajp1_memzero(&ctx, sizeof(ctx));
     if (n == 0 || !gw->cfg.send)
         return false;
-    if (!gw->cfg.send(gw->cfg.user, dest_mac, frame, n))
+    if (via_relay_node) {
+        if (!ajp1_gw_relay_deliver(gw, via_relay_node, frame, n, level))
+            return false;
+    } else if (!gw->cfg.send(gw->cfg.user, dest_mac, frame, n)) {
         return false;
+    }
     gw->stat.tx_ack++;
+    if (pending_len > 0)
+        ajp1_gw_rekey_piggyback_sent(gw, rec, seq, now_ms);
+    return true;
+}
+
+/* §4.1 试解限流槽（与 0x08 通知限流共用 rollback_limit） */
+bool ajp1_gw_trial_allowed(struct ajp1_gateway *gw,
+                           const uint8_t node_id[6], uint64_t now_ms)
+{
+    size_t slot = AJP1_REGISTRY_MAX_DEVICES;
+    for (size_t i = 0; i < AJP1_REGISTRY_MAX_DEVICES; i++) {
+        if (gw->rollback_limit[i].used &&
+            memcmp(gw->rollback_limit[i].node_id, node_id, 6) == 0) {
+            slot = i;
+            break;
+        }
+        if (!gw->rollback_limit[i].used &&
+            slot == AJP1_REGISTRY_MAX_DEVICES)
+            slot = i;
+    }
+    if (slot == AJP1_REGISTRY_MAX_DEVICES)
+        return false; /* 槽满（设备数上限内不可达），fail-closed */
+    if (!gw->rollback_limit[slot].used) {
+        gw->rollback_limit[slot].used = true;
+        memcpy(gw->rollback_limit[slot].node_id, node_id, 6);
+        gw->rollback_limit[slot].last_notify_ms = NEVER_MS;
+        gw->rollback_limit[slot].last_gen32_ms = NEVER_MS;
+        gw->rollback_limit[slot].last_trial_ms = NEVER_MS;
+    }
+    uint64_t last = gw->rollback_limit[slot].last_trial_ms;
+    if (last != NEVER_MS && now_ms >= last && now_ms - last < 10000u)
+        return false;
+    gw->rollback_limit[slot].last_trial_ms = now_ms;
     return true;
 }
 
@@ -198,6 +295,8 @@ static void gw_pair_on_paired(void *user,
     if (old) {
         rec.caps = old->caps;
         rec.device_type = old->device_type;
+        rec.route_valid = old->route_valid;
+        memcpy(rec.route_relay_node, old->route_relay_node, 6);
     }
     rec.used = true;
     memcpy(rec.node_id, result->dev_node_id, 6);
@@ -289,19 +388,26 @@ void ajp1_gateway_rx(struct ajp1_gateway *gw, const uint8_t *frame,
             gw->stat.rx_bad_frame++; /* 下行 Data 不该从空口进来 */
             return;
         }
-        ajp1_gw_rx_data(gw, frame, len, &hdr, src_mac, now_ms);
+        ajp1_gw_rx_data(gw, frame, len, &hdr, src_mac, NULL, now_ms);
         break;
     case AJP1_FT_PROBE:
-        ajp1_gw_rx_probe(gw, frame, len, &hdr, src_mac, now_ms);
+        ajp1_gw_rx_probe(gw, frame, len, &hdr, src_mac, NULL, now_ms);
         break;
     case AJP1_FT_DISCOVER:
         ajp1_gw_rx_discover(gw, frame, &hdr);
         break;
     case AJP1_FT_PAIR:
         (void)ajp1_pair_hub_rx(&gw->pair, frame, len, now_ms);
+        /* 全局限速计数镜像进 gateway stat（hub/status 上报） */
+        gw->stat.pair_rate_limited = gw->pair.stat_rate_limited;
+        gw->stat.pair_busy_dropped = gw->pair.stat_busy_dropped;
+        gw->stat.pair_budget_dropped = gw->pair.stat_budget_dropped;
+        gw->stat.pair_abort_limited = gw->pair.stat_abort_limited;
+        gw->stat.pair_priority_admitted =
+            gw->pair.stat_priority_admitted;
         break;
     case AJP1_FT_RELAY:
-        gw->stat.rx_relay_dropped++; /* 本期不做中继拆封 */
+        ajp1_gw_rx_relay(gw, frame, len, &hdr, src_mac, now_ms);
         break;
     default: /* Beacon/ACK 上行方向错误 */
         gw->stat.rx_bad_frame++;

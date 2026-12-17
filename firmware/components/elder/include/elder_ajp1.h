@@ -1,8 +1,8 @@
 /*
  * elder_ajp1.h —— AJP1 网关胶水对外接口（第③b期网关 + ③c MQTT 桥）。
  *
- * 开关语义：CONFIG_ELDER_AJP1_ENABLE 默认关。关时三个函数都是
- * 空实现（start/open 返回 false、close 空操作），调用方可以
+ * 开关语义：CONFIG_ELDER_AJP1_ENABLE 默认关。关时各函数都是
+ * 空实现（start/open/revoke 返回 false、close 空操作），调用方可以
  * 无条件调用；elder_bridge.cc 的调用点另有 #if 守卫，关时
  * 连调用都不存在，固件行为零变化。
  *
@@ -42,6 +42,17 @@ bool elder_ajp1_open_pair_window(const char code[4], uint32_t seconds);
 
 /* 关闭配对窗口（排队执行；未启动时为空操作）。 */
 void elder_ajp1_close_pair_window(void);
+
+/*
+ * 本地吊销一台已配对设备（线级 §13 家庭本地吊销）：排队给
+ * 网关任务执行 ajp1_gateway_revoke——删记录抹 DeviceKey、
+ * node_id 入墓碑、事件 30 上送、注册表立即落盘并触发
+ * hub/devices 快照（与现有吊销路径一致）。node_id 为配对
+ * 时分配的 6 字节设备标识。返回 true 仅表示请求已排队；
+ * 设备不存在时任务内记日志、无事件。网关未启动或开关关
+ * 时返回 false（空实现）。
+ */
+bool elder_ajp1_revoke_device(const uint8_t node_id[6]);
 
 /*
  * 优雅关机最后一报：排队发 hub/status online:false（尽力发，
