@@ -623,11 +623,11 @@ static void test_command(void)
               ajp1_mqtt_cmd_dedup_seen_or_add(&dedup, 100) &&
               !ajp1_mqtt_cmd_dedup_seen_or_add(&dedup, 101),
           "command_id 去重");
-    for (int64_t i = 0; i < 40; i++)
+    for (int64_t i = 0; i < 70; i++)
         ajp1_mqtt_cmd_dedup_seen_or_add(&dedup, 1000 + i);
-    check(ajp1_mqtt_cmd_dedup_seen_or_add(&dedup, 1039) &&
+    check(ajp1_mqtt_cmd_dedup_seen_or_add(&dedup, 1069) &&
               !ajp1_mqtt_cmd_dedup_seen_or_add(&dedup, 100),
-          "去重表环形淘汰最旧");
+          "去重表环形淘汰最旧（容量64）");
 }
 
 /* ---------------- 离线队列 ---------------- */
@@ -903,6 +903,129 @@ static void test_conn_decision(void)
           "endpoint NULL 拒绝");
 }
 
+/* ---------------- 去重持久化 + L3 本地告警（#21/#22） ---------------- */
+
+static void test_dedup_persist(void)
+{
+    g_group = "[MQTT-DEDUP-PERSIST]";
+    printf("%s 去重表序列化/重启恢复/过期清理/坏blob\n", g_group);
+
+    struct ajp1_mqtt_cmd_dedup d;
+    ajp1_mqtt_cmd_dedup_init(&d);
+    ajp1_mqtt_cmd_dedup_add(&d, 5001, 2000003600u);
+    ajp1_mqtt_cmd_dedup_add(&d, 5002, 2000003600u);
+    ajp1_mqtt_cmd_dedup_add(&d, 5003, 1000u); /* 已过期条目 */
+    uint8_t blob[AJP1_MQTT_CMD_DEDUP_BLOB_MAX];
+    size_t len = ajp1_mqtt_cmd_dedup_serialize(&d, blob, sizeof(blob));
+    check(len == 5 + 3 * 12 + 4, "去重 blob 长度");
+
+    /* 重启模拟：新表从 blob 恢复，重投同一 id 被拒 */
+    struct ajp1_mqtt_cmd_dedup d2;
+    check(ajp1_mqtt_cmd_dedup_deserialize(&d2, blob, len) &&
+              ajp1_mqtt_cmd_dedup_seen(&d2, 5001, 2000000000u) &&
+              ajp1_mqtt_cmd_dedup_seen(&d2, 5002, 2000000000u) &&
+              !ajp1_mqtt_cmd_dedup_seen(&d2, 5004, 2000000000u),
+          "★ 重启恢复后重投 command_id 被拒");
+    /* 过期清理：5003 过期被清，未过期保留；时钟不可信不清理 */
+    check(!ajp1_mqtt_cmd_dedup_seen(&d2, 5003, 2000000000u) &&
+              d2.count == 2,
+          "过期条目清理回收容量");
+    struct ajp1_mqtt_cmd_dedup d3;
+    ajp1_mqtt_cmd_dedup_deserialize(&d3, blob, len);
+    check(ajp1_mqtt_cmd_dedup_seen(&d3, 5003, 0) && d3.count == 3,
+          "时钟不可信不清理（防误删放行重复）");
+    /* 满表序列化往返：顺序与淘汰语义保持 */
+    struct ajp1_mqtt_cmd_dedup full;
+    ajp1_mqtt_cmd_dedup_init(&full);
+    for (int64_t i = 0; i < 70; i++)
+        ajp1_mqtt_cmd_dedup_add(&full, 6000 + i, 0);
+    len = ajp1_mqtt_cmd_dedup_serialize(&full, blob, sizeof(blob));
+    struct ajp1_mqtt_cmd_dedup full2;
+    check(len == AJP1_MQTT_CMD_DEDUP_BLOB_MAX &&
+              ajp1_mqtt_cmd_dedup_deserialize(&full2, blob, len) &&
+              ajp1_mqtt_cmd_dedup_seen(&full2, 6069, 0) &&
+              !ajp1_mqtt_cmd_dedup_seen(&full2, 6000, 0),
+          "满表往返：最新保留、最旧已淘汰");
+    ajp1_mqtt_cmd_dedup_add(&full2, 7000, 0);
+    check(!ajp1_mqtt_cmd_dedup_seen(&full2, 6006, 0) &&
+              ajp1_mqtt_cmd_dedup_seen(&full2, 7000, 0),
+          "恢复后新增淘汰最旧（顺序语义保持）");
+    /* 坏 blob：篡改/截断/错 magic 一律拒绝且空表 */
+    blob[10] ^= 0xFF;
+    struct ajp1_mqtt_cmd_dedup bad;
+    check(!ajp1_mqtt_cmd_dedup_deserialize(&bad, blob, len) &&
+              bad.count == 0,
+          "篡改 blob CRC 拒绝");
+    check(!ajp1_mqtt_cmd_dedup_deserialize(&bad, blob, len - 1),
+          "截断 blob 拒绝");
+    check(ajp1_mqtt_cmd_dedup_serialize(&full, blob, 8) == 0,
+          "缓冲不足序列化返回 0");
+}
+
+static int g_alarm_raises, g_alarm_clears;
+static void alarm_raise_cb(void *user,
+                           const struct ajp1_local_alarm *a)
+{
+    (void)user;
+    (void)a;
+    g_alarm_raises++;
+}
+static void alarm_clear_cb(void *user)
+{
+    (void)user;
+    g_alarm_clears++;
+}
+
+static void test_local_alarm(void)
+{
+    g_group = "[LOCAL-ALARM]";
+    printf("%s L3 本地告警触发/云端cancel压制不了/本地确认解除\n",
+           g_group);
+    static const uint8_t node[6] = {0x24, 0x6f, 0x28, 0xab, 0xcd, 0xef};
+    struct ajp1_local_alarm a;
+    g_alarm_raises = g_alarm_clears = 0;
+    ajp1_local_alarm_init(&a, alarm_raise_cb, alarm_clear_cb, NULL);
+
+    check(!ajp1_local_alarm_on_event(&a, node, 3, 2, 1, 10) &&
+              !a.active,
+          "L2 跌倒不触发本地告警");
+    check(!ajp1_local_alarm_on_event(&a, node, 19, 3, 1, 11) &&
+              !a.active,
+          "cancel 事件本身不触发");
+    check(ajp1_local_alarm_on_event(&a, node, 3, 3, 1, 12) &&
+              a.active && g_alarm_raises == 1,
+          "★ L3 跌倒触发本地告警并回调鸣响");
+    /* 云端 cancel/sos_confirm 压制不了 */
+    check(ajp1_local_alarm_cloud_cancel(&a, 67) && a.active &&
+              g_alarm_clears == 0,
+          "★ 云端 cancel 后本地告警仍 active");
+    check(ajp1_local_alarm_cloud_cancel(&a, 66) && a.active &&
+              a.cloud_cancel_ignored == 2,
+          "★ 云端 sos_confirm 后本地告警仍 active");
+    check(ajp1_local_alarm_cloud_cancel(&a, 64) && a.active &&
+              a.cloud_cancel_ignored == 2,
+          "普通命令不计云端取消");
+    /* 告警中再来 L3 SOS：更新事件并重触发，不叠加状态 */
+    check(ajp1_local_alarm_on_event(&a, node, 18, 3, 1, 13) &&
+              a.active && a.event_no == 18 && g_alarm_raises == 2,
+          "告警中 L3 SOS 重触发");
+    /* 非法来源不能解除；本地确认才解除 */
+    check(!ajp1_local_alarm_local_confirm(
+              &a, (enum ajp1_local_alarm_source)99) &&
+              a.active,
+          "非法确认来源不解除");
+    check(ajp1_local_alarm_local_confirm(
+              &a, AJP1_LOCAL_CONFIRM_BUTTON) &&
+              !a.active && g_alarm_clears == 1,
+          "本地按键确认解除并回调停鸣");
+    check(!ajp1_local_alarm_local_confirm(
+              &a, AJP1_LOCAL_CONFIRM_VOICE),
+          "未告警时本地确认无操作");
+    check(ajp1_local_alarm_on_event(&a, node, 10, 3, 1, 14) &&
+              a.active,
+          "L3 烟雾触发本地告警");
+}
+
 int main(void)
 {
     test_topics();
@@ -913,6 +1036,8 @@ int main(void)
     test_queue();
     test_pacer();
     test_conn_decision();
+    test_dedup_persist();
+    test_local_alarm();
     printf("AJP1 mqtt host test: 通过 %d 项，失败 %d 项\n", g_pass,
            g_fail);
     printf("结论：**%s**\n", g_fail == 0 ? "绿" : "红");

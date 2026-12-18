@@ -64,6 +64,7 @@
 #include "ajp1_mqtt.h"
 #include "ajp1_port_esp32.h"
 #include "ajp1_registry.h"
+#include "elder_rgb.h" /* L3 本地告警灯效（ALARM 优先级槽） */
 
 static const char *TAG = "elder.ajp1";
 
@@ -92,6 +93,7 @@ enum bridge_op {
     OP_MQTT_DATA,       /* topic/payload 为 malloc 副本，任务释放 */
     OP_PUBLISH_OFFLINE, /* 优雅关机最后一报 online:false */
     OP_REVOKE_DEVICE,   /* node_id 本地吊销（§13） */
+    OP_LOCAL_ALARM_CONFIRM, /* 本地确认解除 L3 告警，arg=来源 */
 };
 
 struct bridge_cmd {
@@ -135,6 +137,8 @@ static struct {
     struct ajp1_mqtt_queue queue; /* 64 条 x 约 536B 静态表 */
     struct ajp1_mqtt_pacer pacer;
     struct ajp1_mqtt_cmd_dedup dedup;
+    struct ajp1_local_alarm local_alarm;
+    volatile bool local_alarm_active; /* 查询镜像（任务内写） */
     struct cmd_map_entry cmd_map[CMD_MAP_CAP];
     struct {
         bool used;
@@ -312,6 +316,81 @@ static void queue_load(void)
                  loaded, bad);
 }
 
+/* ---------------- command_id 去重 NVS 落盘（#21） ----------------
+ * 命名空间 ajp1、单键 mq_dedup：执行前登记并 commit 成功
+ * 才执行（先落盘后动作）；重启加载恢复，同一 command_id
+ * 重投被拒。坏 blob 空表启动（命令过期判定仍兜底）。 */
+
+static bool dedup_persist(void)
+{
+    uint8_t blob[AJP1_MQTT_CMD_DEDUP_BLOB_MAX];
+    size_t len = ajp1_mqtt_cmd_dedup_serialize(&g.dedup, blob,
+                                               sizeof(blob));
+    if (len == 0)
+        return false;
+    nvs_handle_t h;
+    if (nvs_open(AJP1_STORAGE_NS, NVS_READWRITE, &h) != ESP_OK)
+        return false;
+    esp_err_t err = nvs_set_blob(h, "mq_dedup", blob, len);
+    if (err == ESP_OK)
+        err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "命令去重表落盘失败: %s", esp_err_to_name(err));
+    return err == ESP_OK;
+}
+
+static void dedup_load(void)
+{
+    ajp1_mqtt_cmd_dedup_init(&g.dedup);
+    nvs_handle_t h;
+    if (nvs_open(AJP1_STORAGE_NS, NVS_READONLY, &h) != ESP_OK)
+        return;
+    uint8_t blob[AJP1_MQTT_CMD_DEDUP_BLOB_MAX];
+    size_t len = sizeof(blob);
+    esp_err_t err = nvs_get_blob(h, "mq_dedup", blob, &len);
+    nvs_close(h);
+    if (err == ESP_ERR_NVS_NOT_FOUND)
+        return;
+    if (err != ESP_OK ||
+        !ajp1_mqtt_cmd_dedup_deserialize(&g.dedup, blob, len)) {
+        ESP_LOGW(TAG, "命令去重表恢复失败，空表启动（过期判定兜底）");
+        ajp1_mqtt_cmd_dedup_init(&g.dedup);
+        return;
+    }
+    ESP_LOGI(TAG, "命令去重表恢复 %u 条", (unsigned)g.dedup.count);
+}
+
+/* ---------------- L3 本地告警声光（#22） ----------------
+ * 现有可用能力：elder_rgb ALARM 优先级槽（红快闪、常驻
+ * 直到释放，与服药升级共用同一槽——服药确认 elder_rgb_
+ * med_done 也会释放 ALARM 槽，可能盖掉本告警灯效，状态
+ * 机本身不受影响，下一次 L3 重触发；已知边界）。
+ * 无跌倒/SOS 专用预录语音片段，不复用服药话术冒充告警
+ * 播报；语音播报待专用片段/本地 TTS 接入。 */
+
+static void local_alarm_raise(void *user,
+                              const struct ajp1_local_alarm *a)
+{
+    (void)user;
+    g.local_alarm_active = true;
+    elder_rgb_request(ELDER_RGB_PRIO_ALARM, ELDER_FX_BLINK_FAST,
+                      0xFF0000, 0);
+    char node[13];
+    hex6(a->node_id, node);
+    ESP_LOGW(TAG, "L3 本地告警触发 node=%s event=%u（红快闪常驻，"
+                  "云端 cancel 不能停，待本地确认）",
+             node, a->event_no);
+}
+
+static void local_alarm_clear(void *user)
+{
+    (void)user;
+    g.local_alarm_active = false;
+    elder_rgb_release(ELDER_RGB_PRIO_ALARM);
+    ESP_LOGW(TAG, "L3 本地告警已本地确认解除");
+}
+
 /* 入队 + 落盘。成功返回 true；失败队列保持不变（淘汰已发生
  * 时被淘汰条目在 RAM 中已覆写、NVS 中仍在，重启后恢复——
  * 宁可重发旧条目也不丢新条目的假象，日志明说）。 */
@@ -471,13 +550,11 @@ static bool store_event(void *user, const struct ajp1_gateway_event *ev)
 static void on_event(void *user, const struct ajp1_gateway_event *ev)
 {
     (void)user;
-    if (ev->level >= 3) {
-        char node[13];
-        hex6(ev->node_id, node);
-        ESP_LOGW(TAG, "L3 事件 node=%s event=%u（本地声光联动"
-                      "未接，先入队上送）",
-                 node, ev->event);
-    }
+    /* L3 跌倒/SOS/烟气即触发本地告警（不等云端、云端也
+     * 停不掉）；事件本身已由 store_event 入离线队列上送。 */
+    ajp1_local_alarm_on_event(&g.local_alarm, ev->node_id,
+                              ev->event, ev->level, ev->boot,
+                              ev->seq);
 }
 
 /* 合成 27 入队（过期/未知/设备未知/对账过期/吊销）。 */
@@ -803,10 +880,32 @@ static void handle_command(const char *topic, size_t topic_len,
                  node);
         return;
     }
-    if (ajp1_mqtt_cmd_dedup_seen_or_add(&g.dedup, out.command_id)) {
+    uint32_t now_s = now_unix();
+    if (ajp1_mqtt_cmd_dedup_seen(&g.dedup, out.command_id, now_s)) {
         ESP_LOGI(TAG, "命令重复投递忽略 command_id=%ld",
                  (long)out.command_id);
         return;
+    }
+    /* 先登记落盘后动作（#21）：重启后重投同一 id 被拒。
+     * 落盘失败时可执行命令 fail-closed 回失败回执不执行
+     * （后端可新建命令重试）；过期/拒绝命令本就不执行，
+     * 落盘失败只告警、回执照发。 */
+    ajp1_mqtt_cmd_dedup_add(
+        &g.dedup, out.command_id,
+        now_s != 0 ? now_s + out.ttl_ms / 1000u : 0);
+    bool dedup_persisted = dedup_persist();
+    if (verdict == AJP1_MQTT_CMD_EXECUTE && !dedup_persisted) {
+        ESP_LOGE(TAG, "去重落盘失败，命令不执行 command_id=%ld",
+                 (long)out.command_id);
+        synthesize_result(node_id, out.command_id, NULL, 1, 0x06);
+        return;
+    }
+    if (verdict == AJP1_MQTT_CMD_EXECUTE &&
+        (out.command == 66 || out.command == 67) &&
+        ajp1_local_alarm_cloud_cancel(&g.local_alarm, out.command)) {
+        ESP_LOGW(TAG, "云端 %s 到达：本地 L3 告警继续鸣响，"
+                      "仅停云端通知（待本地确认）",
+                 out.command == 67 ? "cancel" : "sos_confirm");
     }
     if (verdict == AJP1_MQTT_CMD_EXPIRED ||
         verdict == AJP1_MQTT_CMD_REJECT) {
@@ -1223,6 +1322,12 @@ static void handle_cmd(const struct bridge_cmd *cmd)
     } else if (cmd->op == 2) {
         ajp1_gateway_close_pair_window(&g.gateway);
         ESP_LOGI(TAG, "配对窗口已关闭");
+    } else if (cmd->op == OP_LOCAL_ALARM_CONFIRM) {
+        bool ok = ajp1_local_alarm_local_confirm(
+            &g.local_alarm,
+            (enum ajp1_local_alarm_source)cmd->arg);
+        ESP_LOGW(TAG, "本地确认解除 L3 告警来源=%ld %s",
+                 (long)cmd->arg, ok ? "完成" : "无告警/来源非法");
     } else if (cmd->op == OP_REVOKE_DEVICE) {
         /* 吊销在网关任务内执行：事件 30 经 on_gen_event 入队
          * 并置 snapshot_pending，注册表计数变化经
@@ -1387,7 +1492,10 @@ bool elder_ajp1_start(void)
      * store_event 只在任务内被调用，无并发） */
     queue_load();
     ajp1_mqtt_pacer_init(&g.pacer);
-    ajp1_mqtt_cmd_dedup_init(&g.dedup);
+    dedup_load();
+    ajp1_local_alarm_init(&g.local_alarm, local_alarm_raise,
+                          local_alarm_clear, NULL);
+    g.local_alarm_active = false;
     g.sync_stage = 2;
     g.snapshot_pending = true;
 
@@ -1467,6 +1575,21 @@ bool elder_ajp1_revoke_device(const uint8_t node_id[6])
     return xQueueSend(g.cmd_queue, &cmd, 0) == pdTRUE;
 }
 
+bool elder_ajp1_local_alarm_confirm(int source)
+{
+    if (!g.started)
+        return false;
+    struct bridge_cmd cmd = {0};
+    cmd.op = OP_LOCAL_ALARM_CONFIRM;
+    cmd.arg = source;
+    return xQueueSend(g.cmd_queue, &cmd, 0) == pdTRUE;
+}
+
+bool elder_ajp1_local_alarm_active(void)
+{
+    return g.started && g.local_alarm_active;
+}
+
 #else /* !CONFIG_ELDER_AJP1_ENABLE —— 空实现，零行为变化 */
 
 bool elder_ajp1_start(void)
@@ -1492,6 +1615,17 @@ void elder_ajp1_publish_offline(void)
 bool elder_ajp1_revoke_device(const uint8_t node_id[6])
 {
     (void)node_id;
+    return false;
+}
+
+bool elder_ajp1_local_alarm_confirm(int source)
+{
+    (void)source;
+    return false;
+}
+
+bool elder_ajp1_local_alarm_active(void)
+{
     return false;
 }
 

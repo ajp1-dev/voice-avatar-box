@@ -36,6 +36,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ajp1_cmd_guard.h" /* command_id 去重 / L3 本地告警 */
 #include "ajp1_gateway.h"  /* struct ajp1_gateway_event / gen_event */
 #include "ajp1_registry.h" /* struct ajp1_registry（快照） */
 
@@ -254,21 +255,8 @@ enum ajp1_mqtt_cmd_verdict ajp1_mqtt_command_translate(
     const char *json, size_t json_len, uint32_t now_unix,
     struct ajp1_mqtt_cmd_out *out);
 
-/* command_id 去重表（重订阅补发会重复投递同一命令）：环形
- * 保留最近 32 个已处理 id。易失即可——重启后后端只补发
- * queued（未收到过的）命令，sent 不重发，重复执行窗口只在
- * 同一连接生命周期内。 */
-#define AJP1_MQTT_CMD_DEDUP_CAP 32u
-struct ajp1_mqtt_cmd_dedup {
-    int64_t ids[AJP1_MQTT_CMD_DEDUP_CAP];
-    uint8_t head;
-    uint8_t count;
-};
-void ajp1_mqtt_cmd_dedup_init(struct ajp1_mqtt_cmd_dedup *d);
-/* 已见过返回 true（调用方忽略该命令、不重复执行不重复回执）；
- * 未见过则登记并返回 false。 */
-bool ajp1_mqtt_cmd_dedup_seen_or_add(struct ajp1_mqtt_cmd_dedup *d,
-                                     int64_t command_id);
+/* command_id 去重表（容量 64、带过期、序列化落 NVS）与
+ * L3 本地告警状态机见 ajp1_cmd_guard.h（评估表 #21/#22）。 */
 
 /* ---------------- 离线队列 ---------------- */
 

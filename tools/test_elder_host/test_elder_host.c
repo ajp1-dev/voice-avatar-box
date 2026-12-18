@@ -24,6 +24,7 @@
 #include "stubs.h"
 #include "esp_heap_caps.h"   /* T16：replace_all 的堆快照区对账 */
 
+#include "elder_ota_guard.h" /* T23：OTA 防回滚（评估表 #23） */
 #include "elder_reminder.h"
 #include "elder_ui.h"
 #include "elder_sync.h"   /* ELDER_CFM_VOICE：T13 要断言确认方式不被写成 BUTTON */
@@ -2082,6 +2083,89 @@ static void test_first_ringing_picks_ringing(void)
           det("first_ringing=%d（应为 -1）", elder_reminder_first_ringing()));
 }
 
+/* T23 OTA 防回滚（评估表 #23）：force 不得装旧版、水位重启不倒退。
+ * 反向成对：正常升级必须放行（防把守卫修成「永远拒绝」），
+ * 同版本无 force 不装、force 可重装（策略明确）。 */
+static void test_ota_anti_rollback(void)
+{
+    printf("\n-- T23 OTA 防回滚：force旧版被拒、水位不倒退 --\n");
+    stub_nvs_init();
+
+    /* 纯判定：无水位 */
+    check("T23 正常升级放行（2.0.5 -> 2.0.6）",
+          elder_ota_guard_decide("2.0.5", "2.0.6", NULL, false, false)
+              == ELDER_OTA_ALLOW_NEWER, NULL);
+    check("T23 旧版被拒（2.0.5 -> 2.0.4）",
+          elder_ota_guard_decide("2.0.5", "2.0.4", NULL, false, false)
+              == ELDER_OTA_REJECT_OLDER, NULL);
+    check("T23 ★ force 旧版仍被拒（force 不绕过防回滚）",
+          elder_ota_guard_decide("2.0.5", "2.0.4", NULL, true, false)
+              == ELDER_OTA_REJECT_OLDER, NULL);
+    check("T23 同版本无 force 不装",
+          elder_ota_guard_decide("2.0.5", "2.0.5", NULL, false, false)
+              == ELDER_OTA_REJECT_SAME_NO_FORCE, NULL);
+    check("T23 同版本 force 允许重装",
+          elder_ota_guard_decide("2.0.5", "2.0.5", NULL, true, false)
+              == ELDER_OTA_ALLOW_REINSTALL, NULL);
+    check("T23 畸形版本 fail-closed（2.0.x / 空 / 后缀）",
+          elder_ota_guard_decide("2.0.5", "2.0.x", NULL, true, false)
+                  == ELDER_OTA_REJECT_MALFORMED
+              && elder_ota_guard_decide("2.0.5", "", NULL, true, false)
+                  == ELDER_OTA_REJECT_MALFORMED
+              && elder_ota_guard_decide("2.0.5", "9.9.9-rc1", NULL, true, false)
+                  == ELDER_OTA_REJECT_MALFORMED, NULL);
+    check("T23 缺段按 0（1.0 == 1.0.0，不算更新）",
+          elder_ota_guard_decide("1.0.0", "1.0", NULL, false, false)
+              == ELDER_OTA_REJECT_SAME_NO_FORCE, NULL);
+    check("T23 开发覆盖放行但单独标记",
+          elder_ota_guard_decide("2.0.5", "2.0.4", NULL, false, true)
+              == ELDER_OTA_ALLOW_DEV_OVERRIDE, NULL);
+
+    /* 水位：标记有效抬升、只升不降、跨「重启」不倒退。
+     * 守卫无 RAM 缓存、每次读 NVS ⇒ 不调 stub_nvs_init 直接重读
+     * 即模拟重启后读数。 */
+    char hwm[32];
+    check("T23 初始无水位",
+          elder_ota_guard_hwm(hwm, sizeof(hwm)) != 0 || hwm[0] == '\0', NULL);
+    elder_ota_guard_note_valid("2.0.6");
+    elder_ota_guard_hwm(hwm, sizeof(hwm));
+    check("T23 标记有效后水位=2.0.6", strcmp(hwm, "2.0.6") == 0, det("hwm=%s", hwm));
+    elder_ota_guard_note_valid("2.0.5"); /* 防砖切回旧版后标记：不得倒退 */
+    elder_ota_guard_hwm(hwm, sizeof(hwm));
+    check("T23 ★ 水位只升不降（旧版标记不拉低）",
+          strcmp(hwm, "2.0.6") == 0, det("hwm=%s", hwm));
+
+    /* 防砖回滚场景：运行 2.0.5、水位 2.0.6 */
+    check("T23 低于水位的中间版被拒（运行2.0.5/水位2.0.6 -> 2.0.5.1）",
+          elder_ota_guard_decide("2.0.5", "2.0.5.1", "2.0.6", false, false)
+              == ELDER_OTA_REJECT_BELOW_HWM, NULL);
+    check("T23 ★ force 低于水位仍被拒",
+          elder_ota_guard_decide("2.0.5", "2.0.5.1", "2.0.6", true, false)
+              == ELDER_OTA_REJECT_BELOW_HWM, NULL);
+    check("T23 等于水位可重装（2.0.5 -> 2.0.6）",
+          elder_ota_guard_decide("2.0.5", "2.0.6", "2.0.6", false, false)
+              == ELDER_OTA_ALLOW_NEWER, NULL);
+    check("T23 高于水位正常升级放行（-> 2.0.7）",
+          elder_ota_guard_decide("2.0.5", "2.0.7", "2.0.6", false, false)
+              == ELDER_OTA_ALLOW_NEWER, NULL);
+
+    /* 带 NVS 的完整入口（Kconfig 覆盖默认关） */
+    check("T23 guard_check 拒 force 旧版",
+          !elder_ota_guard_check("2.0.6", "2.0.4", true), NULL);
+    check("T23 guard_check 放行正常升级",
+          elder_ota_guard_check("2.0.6", "2.0.7", false), NULL);
+
+    /* URL 方案：https 放行、http 默认拒、开发覆盖才许 */
+    check("T23 https URL 放行",
+          elder_ota_url_allowed("https://example.com/fw.bin", false), NULL);
+    check("T23 ★ http URL 默认被拒",
+          !elder_ota_url_allowed("http://example.com/fw.bin", false), NULL);
+    check("T23 http 仅开发覆盖放行",
+          elder_ota_url_allowed("http://192.168.1.2/fw.bin", true)
+              && !elder_ota_url_allowed("ftp://example.com/fw.bin", true),
+          NULL);
+}
+
 int main(void)
 {
     /* 时区必须与固件一致（elder_bridge.cc 同样固定 CST-8）：
@@ -2115,6 +2199,7 @@ int main(void)
     test_replace_all_empty_clears_table();
     test_content_fallback_claims_once();
     test_first_ringing_picks_ringing();
+    test_ota_anti_rollback();
 
     printf("\n=== 堆对账（T16）===\n");
     /* replace_all 的旧表快照区现在走 heap_caps_malloc：真机上 7 份定长数组

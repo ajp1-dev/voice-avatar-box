@@ -29,6 +29,10 @@ idf_component_register(
         # 编译，关时是空实现（函数为空操作/返回 false），开时音箱
         # 作 AJP1 网关并以独立 MQTT 连接上送事件。
         "src/ajp1_bridge.c"
+        # OTA 防回滚守卫（评估表 #23）：版本判定纯逻辑 + NVS 水位。
+        # 放 elder 组件（sync 不碰）而非上游 ota.cc；ota.cc 只薄调用。
+        # 主机测试 tools/test_elder_host 编译同一文件。
+        "src/elder_ota_guard.c"
     INCLUDE_DIRS "include"
     REQUIRES
         driver

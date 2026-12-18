@@ -536,24 +536,3 @@ enum ajp1_mqtt_cmd_verdict ajp1_mqtt_command_translate(
     out->verdict = AJP1_MQTT_CMD_EXECUTE;
     return out->verdict;
 }
-
-/* ---------------- command_id 去重表 ---------------- */
-
-void ajp1_mqtt_cmd_dedup_init(struct ajp1_mqtt_cmd_dedup *d)
-{
-    memset(d, 0, sizeof(*d));
-}
-
-bool ajp1_mqtt_cmd_dedup_seen_or_add(struct ajp1_mqtt_cmd_dedup *d,
-                                     int64_t command_id)
-{
-    for (uint8_t i = 0; i < d->count; i++) {
-        if (d->ids[i] == command_id)
-            return true;
-    }
-    d->ids[d->head] = command_id;
-    d->head = (uint8_t)((d->head + 1) % AJP1_MQTT_CMD_DEDUP_CAP);
-    if (d->count < AJP1_MQTT_CMD_DEDUP_CAP)
-        d->count++;
-    return false;
-}

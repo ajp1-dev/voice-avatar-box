@@ -60,6 +60,7 @@
 | `main/boards/esp32-cgc/esp32_cgc_board.cc` | 同上 |
 | `main/boards/common/wifi_board.cc` | 配网热点前缀 XiaoZhi + 唤醒词注释同步 |
 | `sdkconfig.defaults` | elder-companion overlay 段（板卡/显示风格/后端地址） |
+| `main/ota.cc` / `main/ota.h` | elder 时间接口声明、server_time 时区修正、ajp1_mqtt 凭据段解析（③c）、OTA 防回滚薄调用（`elder-ota-anti-rollback` 标记，判定在 elder 组件 `elder_ota_guard.c`）；merge --check 守后两项标记 |
 
 一次 `sync`（含 `--force` / `--prune`）会把上面全部**静默覆盖**——因为同步脚本
 只做「与上游内容比对」，**不认识「本地已定制」**。后果不是报错，而是「布局悄悄

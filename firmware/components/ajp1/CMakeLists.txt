@@ -53,6 +53,8 @@ idf_component_register(
         "src/ajp1_mqtt_cmd.c"
         "src/ajp1_mqtt_queue.c"
         "src/ajp1_mqtt_conn.c"
+        "src/ajp1_mqtt_dedup.c"
+        "src/ajp1_local_alarm.c"
         # ESP32 平台层（③b）
         "port/esp32/ajp1_crypto_mbedtls.c"
         "port/esp32/ajp1_transport_espnow.c"

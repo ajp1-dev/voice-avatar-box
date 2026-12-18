@@ -254,4 +254,31 @@ menu "老人陪伴 & 提醒助手 (Elder Companion)"
             生产固件绝不能打开；后端侧对应开关是
             ELDER_AJP1_MQTT_ALLOW_PLAINTEXT，两边都要开才通。
 
+    config ELDER_OTA_ALLOW_DOWNGRADE
+        bool "允许 OTA 降级安装（仅开发，生产绝不能开）"
+        default n
+        help
+            默认关闭：OTA 防回滚守卫（elder_ota_guard.c，评估表 #23）
+            拒绝低于当前版本、或低于 NVS 已安装最高版本水位的镜像，
+            服务端下发的 firmware.force=1 也只能同版本重装、不得
+            向下装。
+
+            打开后守卫放行任意版本（日志明说 DEV OVERRIDE）。
+            ⚠️ 风险：被劫持的 OTA 通道/失陷后端可用 force+旧版
+            （已知漏洞版）把设备降回去。本开关只为开发期反复刷
+            旧版调试而存在，生产固件绝不能打开。
+
+    config ELDER_OTA_ALLOW_PLAINTEXT_HTTP
+        bool "允许 OTA 走明文 http（仅开发/LAN，生产绝不能开）"
+        default n
+        help
+            默认关闭：OTA 检查 URL 与固件下载 URL 只许 https
+            （证书链+主机名由 esp-tls crt bundle 校验，不可由
+            服务端下发关闭）。http 明文通道可被中间人替换固件
+            响应与镜像。
+
+            打开后允许 http://（日志明说 DEV OVERRIDE），供
+            局域网开发部署临时使用；生产固件绝不能打开，
+            LAN 部署也应配 https 后关掉。
+
 endmenu

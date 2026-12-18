@@ -78,7 +78,8 @@ jobs:
             "跨过日界后重启" \
             "旧格式 blob 的提醒与服药记录" \
             "响过位图必须跟着新下标重算" \
-            "开机后必须补响"
+            "开机后必须补响" \
+            "OTA 防回滚：force旧版被拒、水位不倒退"
           do
             grep -qF "$t" "$LOG" || {
               echo "::error::用例组未执行：$t —— 新增用例可能忘了在 main() 里注册"
@@ -188,6 +189,8 @@ jobs:
             "[MQTT-QUEUE] 离线队列满策略/L3优先/补发顺序/序列化" \
             "[MQTT-PACE] 补发节流恒速（后端 10条/秒硬约束）" \
             "[MQTT-TLS] 连接安全决策/endpoint 解析（显式 tls 标志，不按端口推断）" \
+            "[MQTT-DEDUP-PERSIST] 去重表序列化/重启恢复/过期清理/坏blob" \
+            "[LOCAL-ALARM] L3 本地告警触发/云端cancel压制不了/本地确认解除" \
             "[LIMIT-FLOOD] 轮换MAC洪泛被压到低速率/超限静默" \
             "[LIMIT-PRIORITY] 占槽洪泛下合法配对有界延迟完成" \
             "[LIMIT-ABORT] Pair_Error洪泛不锁死合法配对" \

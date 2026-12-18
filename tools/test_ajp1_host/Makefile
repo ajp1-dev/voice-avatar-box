@@ -51,7 +51,9 @@ CORE_SRCS := $(AJP1)/src/ajp1_frame.c \
              $(AJP1)/src/ajp1_mqtt_json.c \
              $(AJP1)/src/ajp1_mqtt_cmd.c \
              $(AJP1)/src/ajp1_mqtt_queue.c \
-             $(AJP1)/src/ajp1_mqtt_conn.c
+             $(AJP1)/src/ajp1_mqtt_conn.c \
+             $(AJP1)/src/ajp1_mqtt_dedup.c \
+             $(AJP1)/src/ajp1_local_alarm.c
 PORT_SRCS := $(AJP1)/port/host/ajp1_crypto_openssl.c
 
 TESTS := test_ajp1_host test_pair test_registry_gateway test_mqtt \

@@ -548,6 +548,15 @@ def check() -> int:
     # 所以不守这条门禁的话，退化成 300 秒盲区不会有任何报错。
     sync_now_ok = MCP_SERVER_CC.is_file() and "elder_sync_request_now" in MCP_SERVER_CC.read_text(encoding="utf-8")
     ok &= sync_now_ok
+    # OTA 防回滚（评估表 #23）：判定逻辑在 elder 组件（sync 不碰），
+    # 但 ota.cc 里的薄调用是直接改上游 —— sync 冲掉后 force=1 装旧版
+    # 的洞静默回来、其余一切照常，所以守标记。ajp1_mqtt 段同文件
+    # 一并守（③c 起就在 ota.cc，此前只靠注释警告）。
+    ota_cc = XIAOZHI / "main" / "ota.cc"
+    ota_guard_ok = ota_cc.is_file() and "elder-ota-anti-rollback" in ota_cc.read_text(encoding="utf-8")
+    ok &= ota_guard_ok
+    ota_ajp1_ok = ota_cc.is_file() and "ajp1_mqtt" in ota_cc.read_text(encoding="utf-8")
+    ok &= ota_ajp1_ok
     print("[merge] 合并状态:", "已合并" if ok else "未合并/不完整")
     print(f"  components/elder : {'OK' if ELDER_DST.is_dir() else 'MISSING'}")
     print(f"  components/ajp1  : {'OK' if AJP1_DST.is_dir() else 'MISSING'}")
@@ -560,6 +569,8 @@ def check() -> int:
     print(f"  lcd_display.cc 全屏提醒: {'OK' if remind_cc_ok else 'MISSING（需求 8）'}")
     print(f"  mcp_server.cc 待机工具: {'OK' if standby_ok else 'MISSING（需求 7）'}")
     print(f"  mcp_server.cc 立刻同步工具: {'OK' if sync_now_ok else 'MISSING（2026-10-29 提醒盲区）'}")
+    print(f"  ota.cc OTA防回滚标记: {'OK' if ota_guard_ok else 'MISSING（被上游同步冲掉？force装旧版洞已回来，见 VENDOR.md ota.cc 行）'}")
+    print(f"  ota.cc ajp1_mqtt段: {'OK' if ota_ajp1_ok else 'MISSING（被上游同步冲掉？AJP1桥将拿不到凭据）'}")
     return 0 if ok else 2
 
 

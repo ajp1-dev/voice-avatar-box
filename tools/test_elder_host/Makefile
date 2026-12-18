@@ -84,7 +84,8 @@ CFLAGS  ?= -std=c99 -D_POSIX_C_SOURCE=200809L \
 
 SRCS     = test_elder_host.c stubs.c \
            $(ELDER)/src/reminder.c \
-           $(ELDER)/src/elder_rmd_sched.c
+           $(ELDER)/src/elder_rmd_sched.c \
+           $(ELDER)/src/elder_ota_guard.c
 BUILD    = build
 
 .PHONY: all run clean

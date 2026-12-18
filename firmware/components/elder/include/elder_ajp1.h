@@ -63,6 +63,19 @@ bool elder_ajp1_revoke_device(const uint8_t node_id[6]);
  */
 void elder_ajp1_publish_offline(void);
 
+/*
+ * L3 本地告警本地确认解除（评估表 #22）：网关收到 L3
+ * 跌倒/SOS/烟气事件即触发本地告警（RGB 红快闪常驻），
+ * 云端 cancel/sos_confirm 停不掉，只能经本接口本地解除。
+ * source：1=机身按键、2=老人语音确认（AUTH_USER）。
+ * UI（按键/语音入口）暂未接，本函数为预留接线点；返回
+ * true 仅表示请求已排队。开关关/未启动返回 false。
+ */
+bool elder_ajp1_local_alarm_confirm(int source);
+
+/* 本地 L3 告警是否鸣响中（查询镜像，UI/排障用）。 */
+bool elder_ajp1_local_alarm_active(void);
+
 #ifdef __cplusplus
 }
 #endif

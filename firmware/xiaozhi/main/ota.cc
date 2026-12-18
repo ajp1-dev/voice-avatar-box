@@ -2,6 +2,13 @@
 #include "system_info.h"
 #include "settings.h"
 #include "assets/lang_config.h"
+/* elder-ota-anti-rollback（评估表 #23）：防降级守卫在 elder 组件
+ * （firmware/components/elder/src/elder_ota_guard.c，merge 拷入、
+ * sync 上游不碰）；本文件是上游文件、sync 会覆盖，只留薄调用。
+ * merge_to_xiaozhi.py --check 守本标记，同步冲掉当场红；重贴步骤
+ * 见 firmware/xiaozhi/VENDOR.md 定制表 ota.cc 行。main 组件的
+ * include 路径含 elder/include（merge overlay 注入）。 */
+#include "elder_ota_guard.h"
 
 #include <cJSON.h>
 #include "sdkconfig.h"  // CONFIG_ELDER_AJP1_ENABLE（elder 组件 Kconfig.projbuild）
@@ -102,6 +109,12 @@ esp_err_t Ota::CheckVersion() {
     std::string url = GetCheckVersionUrl();
     if (url.length() < 10) {
         ESP_LOGE(TAG, "Check version URL is not properly set");
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* elder-ota-anti-rollback：OTA 通道强制 https（证书链+主机名由
+     * esp-tls crt bundle 校验，服务端无权下发关闭）；明文 http 仅
+     * Kconfig ELDER_OTA_ALLOW_PLAINTEXT_HTTP 开发覆盖（默认关）。 */
+    if (!elder_ota_guard_url_ok(url.c_str())) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -338,17 +351,22 @@ esp_err_t Ota::CheckVersion() {
         }
 
         if (cJSON_IsString(version) && cJSON_IsString(url)) {
-            // Check if the version is newer, for example, 0.1.0 is newer than 0.0.1
-            has_new_version_ = IsNewVersionAvailable(current_version_, firmware_version_);
+            /* elder-ota-anti-rollback（评估表 #23）：上游原逻辑
+             * force==1 无条件 has_new_version_=true，可装任意旧版。
+             * 现 force 只允许同版本重装；低于当前版本或低于 NVS
+             * 水位（已证明可启动的最高版本）一律拒，force 不例外。
+             * 判定在 elder_ota_guard_decide（主机测试覆盖）。 */
+            cJSON *force = cJSON_GetObjectItem(firmware, "force");
+            bool force_flag = cJSON_IsNumber(force) && force->valueint == 1;
+            has_new_version_ = elder_ota_guard_check(
+                current_version_.c_str(), firmware_version_.c_str(),
+                force_flag);
             if (has_new_version_) {
                 ESP_LOGI(TAG, "New version available: %s", firmware_version_.c_str());
             } else {
-                ESP_LOGI(TAG, "Current is the latest version");
-            }
-            // If the force flag is set to 1, the given version is forced to be installed
-            cJSON *force = cJSON_GetObjectItem(firmware, "force");
-            if (cJSON_IsNumber(force) && force->valueint == 1) {
-                has_new_version_ = true;
+                ESP_LOGI(TAG, "No installable version (current %s, offered %s, force %d)",
+                         current_version_.c_str(), firmware_version_.c_str(),
+                         force_flag ? 1 : 0);
             }
         }
     } else {
@@ -360,6 +378,15 @@ esp_err_t Ota::CheckVersion() {
 }
 
 void Ota::MarkCurrentVersionValid() {
+    /* elder-ota-anti-rollback：走到这里 = 当前版本已启动并完成
+     * CheckVersion，证明可启动 ⇒ 抬升防降级水位（只升不降、落
+     * NVS）。注意与防砖回滚的区别：下面 esp_ota_mark_app_valid_
+     * cancel_rollback 是取消 bootloader 的启动失败切回旧分区，
+     * 语义不变；水位只决定「以后不许再装低于此版本的镜像」。
+     * 新镜像启动失败被防砖切回旧版时本函数以旧版本被调用，
+     * 水位不抬到失败版本，不锁死后续合法升级。 */
+    elder_ota_guard_note_valid(esp_app_get_description()->version);
+
     auto partition = esp_ota_get_running_partition();
     if (strcmp(partition->label, "factory") == 0) {
         ESP_LOGI(TAG, "Running from factory partition, skipping");
@@ -379,8 +406,13 @@ void Ota::MarkCurrentVersionValid() {
     }
 }
 
-bool Ota::Upgrade(const std::string& firmware_url) {
+bool Ota::Upgrade(const std::string& firmware_url,
+                  const std::string& expected_version) {
     ESP_LOGI(TAG, "Upgrading firmware from %s", firmware_url.c_str());
+    /* elder-ota-anti-rollback：下载通道同样强制 https。 */
+    if (!elder_ota_guard_url_ok(firmware_url.c_str())) {
+        return false;
+    }
     esp_ota_handle_t update_handle = 0;
     auto update_partition = esp_ota_get_next_update_partition(NULL);
     if (update_partition == NULL) {
@@ -391,6 +423,7 @@ bool Ota::Upgrade(const std::string& firmware_url) {
     ESP_LOGI(TAG, "Writing to partition %s at offset 0x%lx", update_partition->label, update_partition->address);
     bool image_header_checked = false;
     std::string image_header;
+    std::string image_version;
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
@@ -442,9 +475,43 @@ bool Ota::Upgrade(const std::string& firmware_url) {
             if (image_header.size() >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t)) {
                 esp_app_desc_t new_app_info;
                 memcpy(&new_app_info, image_header.data() + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t), sizeof(esp_app_desc_t));
-                
+
                 auto current_version = esp_app_get_description()->version;
-                ESP_LOGI(TAG, "Current version: %s, New version: %s", current_version, new_app_info.version);
+                /* new_app_info.version 是定长 char[32]，不保证 NUL
+                 * 结尾时直接 %s 会越界读；先收进 std::string。 */
+                image_version.assign(new_app_info.version,
+                                     strnlen(new_app_info.version,
+                                             sizeof(new_app_info.version)));
+                ESP_LOGI(TAG, "Current version: %s, New version: %s", current_version, image_version.c_str());
+
+                /* elder-ota-anti-rollback：镜像本体复核（第二道门，
+                 * 覆盖手动 URL 路径与服务端版本字段说谎）——
+                 * ① app desc magic 必须对（不是 app 镜像直接拒）；
+                 * ② 镜像版本过防降级守卫（force=true 语义：同版本
+                 *    重装可、低于当前/水位拒）；
+                 * ③ 服务端路径下镜像版本必须等于宣称版本。
+                 * 完整性/签名校验在 esp_ota_end（见下方注释）。 */
+                if (new_app_info.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+                    ESP_LOGE(TAG, "Image app desc magic mismatch, refusing");
+                    return false;
+                }
+                if (!elder_ota_guard_check(current_version,
+                                           image_version.c_str(), true)) {
+                    ESP_LOGE(TAG, "Image version %s rejected by anti-rollback guard",
+                             image_version.c_str());
+                    return false;
+                }
+                if (!expected_version.empty()) {
+                    bool ver_ok = false;
+                    int cmp = elder_ota_version_cmp(image_version.c_str(),
+                                                    expected_version.c_str(),
+                                                    &ver_ok);
+                    if (!ver_ok || cmp != 0) {
+                        ESP_LOGE(TAG, "Image version %s != advertised %s, refusing",
+                                 image_version.c_str(), expected_version.c_str());
+                        return false;
+                    }
+                }
 
                 if (esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle)) {
                     esp_ota_abort(update_handle);
@@ -453,8 +520,21 @@ bool Ota::Upgrade(const std::string& firmware_url) {
                 }
 
                 image_header_checked = true;
+                /* 头部攒够之前收到的字节（含本块）还没写进分区，
+                 * 一次性补写；上游原逻辑在 begin 之前就 esp_ota_
+                 * write(handle=0)，首块小于头部大小时必失败。 */
+                auto werr = esp_ota_write(update_handle, image_header.data(),
+                                          image_header.size());
                 std::string().swap(image_header);
+                if (werr != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to write OTA header data: %s",
+                             esp_err_to_name(werr));
+                    esp_ota_abort(update_handle);
+                    return false;
+                }
+                continue;
             }
+            continue; /* 头部未攒够：只攒不写（守卫未过不落盘） */
         }
         auto err = esp_ota_write(update_handle, buffer, ret);
         if (err != ESP_OK) {
@@ -465,6 +545,17 @@ bool Ota::Upgrade(const std::string& firmware_url) {
     }
     http->Close();
 
+    if (!image_header_checked) {
+        ESP_LOGE(TAG, "Image too short / header never validated, refusing");
+        return false;
+    }
+
+    /* 镜像完整性校验：esp_ota_end 做整镜像校验（段校验和 + 尾部
+     * SHA256 哈希比对）；启用 Secure Boot V2 后此处同时验 RSA/ECDSA
+     * 签名块，签名不对返回 ESP_ERR_OTA_VALIDATE_FAILED 且新镜像
+     * 不会被设为启动分区（见 docs/OTA防回滚与镜像校验.md 的签名
+     * 启用步骤——密钥/eFuse 是作者决策，本仓不带生产密钥）。
+     * 校验失败绝不 set_boot，旧分区继续启动（防砖语义不变）。 */
     esp_err_t err = esp_ota_end(update_handle);
     if (err != ESP_OK) {
         if (err == ESP_ERR_OTA_VALIDATE_FAILED) {
@@ -473,6 +564,28 @@ bool Ota::Upgrade(const std::string& firmware_url) {
             ESP_LOGE(TAG, "Failed to end OTA: %s", esp_err_to_name(err));
         }
         return false;
+    }
+
+    /* elder-ota-anti-rollback：落盘后从分区读回 app desc 复核，
+     * 与下载时校验过的版本一致才许设启动分区（防写偏/串分区）。 */
+    {
+        esp_app_desc_t written;
+        if (esp_ota_get_partition_description(update_partition, &written) != ESP_OK ||
+            written.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+            ESP_LOGE(TAG, "Written image desc unreadable, refusing to set boot");
+            return false;
+        }
+        std::string written_version(written.version,
+                                    strnlen(written.version,
+                                            sizeof(written.version)));
+        bool ver_ok = false;
+        if (elder_ota_version_cmp(written_version.c_str(),
+                                  image_version.c_str(), &ver_ok) != 0 ||
+            !ver_ok) {
+            ESP_LOGE(TAG, "Written image version %s != validated %s, refusing",
+                     written_version.c_str(), image_version.c_str());
+            return false;
+        }
     }
 
     err = esp_ota_set_boot_partition(update_partition);
@@ -487,39 +600,23 @@ bool Ota::Upgrade(const std::string& firmware_url) {
 
 bool Ota::StartUpgrade(std::function<void(int progress, size_t speed)> callback) {
     upgrade_callback_ = callback;
-    return Upgrade(firmware_url_);
+    return Upgrade(firmware_url_, firmware_version_);
 }
 
 bool Ota::StartUpgradeFromUrl(const std::string& url, std::function<void(int progress, size_t speed)> callback) {
     upgrade_callback_ = callback;
-    return Upgrade(url);
-}
-
-std::vector<int> Ota::ParseVersion(const std::string& version) {
-    std::vector<int> versionNumbers;
-    std::stringstream ss(version);
-    std::string segment;
-    
-    while (std::getline(ss, segment, '.')) {
-        versionNumbers.push_back(std::stoi(segment));
-    }
-    
-    return versionNumbers;
+    return Upgrade(url, "");
 }
 
 bool Ota::IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion) {
-    std::vector<int> current = ParseVersion(currentVersion);
-    std::vector<int> newer = ParseVersion(newVersion);
-    
-    for (size_t i = 0; i < std::min(current.size(), newer.size()); ++i) {
-        if (newer[i] > current[i]) {
-            return true;
-        } else if (newer[i] < current[i]) {
-            return false;
-        }
-    }
-    
-    return newer.size() > current.size();
+    /* elder-ota-anti-rollback：走守卫的严格解析（上游 std::stoi
+     * 对非法版本串抛异常崩溃；缺段按 0，"1.0" 不再算比 "1.0.0" 旧）。
+     * 实际安装判定以 elder_ota_guard_check（含水位/force）为准，
+     * 本函数只保留「是否更新」的纯比较语义。 */
+    bool ok = false;
+    int cmp = elder_ota_version_cmp(newVersion.c_str(),
+                                    currentVersion.c_str(), &ok);
+    return ok && cmp > 0;
 }
 
 std::string Ota::GetActivationPayload() {

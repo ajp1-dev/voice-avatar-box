@@ -50,9 +50,11 @@ private:
     std::string serial_number_;
     int activation_timeout_ms_ = 30000;
 
-    bool Upgrade(const std::string& firmware_url);
+    /* elder-ota-anti-rollback：expected_version 非空时镜像 app desc
+     * 版本必须与服务端宣称一致（防版本字段与镜像不一致的降级）。 */
+    bool Upgrade(const std::string& firmware_url,
+                 const std::string& expected_version);
     std::function<void(int progress, size_t speed)> upgrade_callback_;
-    std::vector<int> ParseVersion(const std::string& version);
     bool IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion);
     std::string GetActivationPayload();
     std::unique_ptr<Http> SetupHttp();
